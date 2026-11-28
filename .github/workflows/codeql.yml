@@ -1,0 +1,126 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '31 3 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in step with build.yml: both native builds are launched by Flutter.
+  FLUTTER_VERSION: '3.44.8'
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: actions,               runner: ubuntu-latest, build-mode: none }
+          - { language: c-cpp,                 runner: ubuntu-latest, build-mode: none }
+          - { language: javascript-typescript, runner: ubuntu-latest, build-mode: none }
+          - { language: python,                runner: ubuntu-latest, build-mode: none }
+          - { language: ruby,                  runner: ubuntu-latest, build-mode: none }
+          - { language: rust,                  runner: ubuntu-latest, build-mode: none }
+          - { language: java-kotlin,           runner: ubuntu-latest, build-mode: manual }
+          - { language: swift,                 runner: macos-latest,  build-mode: manual }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - if: matrix.build-mode == 'manual'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: matrix.build-mode == 'manual'
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
+
+      - if: matrix.build-mode == 'manual'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - if: matrix.language == 'java-kotlin'
+        uses: android-actions/setup-android@v3
+        with:
+          # The obsolete SDK package "tools" is not installable; see build.yml.
+          packages: platform-tools
+
+      - if: matrix.language == 'java-kotlin'
+        run: rustup target add aarch64-linux-android
+
+      - if: matrix.language == 'swift'
+        run: rustup target add aarch64-apple-ios
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Compile Android Kotlin through Flutter
+        if: matrix.language == 'java-kotlin'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter pub get
+          # Compiling one ABI exercises the same Kotlin sources.
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee "$RUNNER_TEMP/codeql-android.log"
+          # Cargokit failures can leave Gradle successful with a stale library.
+          if grep -q 'SEVERE' "$RUNNER_TEMP/codeql-android.log"; then
+            echo '::error::Cargokit failed to compile the Android Rust library'
+            exit 1
+          fi
+
+      - name: Compile macOS and iOS Swift through Flutter
+        if: matrix.language == 'swift'
+        working-directory: app
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+          XCODE_XCCONFIG_FILE: ${{ runner.temp }}/codeql-swift.xcconfig
+        run: |
+          # Flutter generates FlutterGeneratedPluginSwiftPackage before invoking
+          # Xcode. Bare xcodebuild cannot build a clean checkout. Use CodeQL's
+          # Xcode autobuild settings for tracing without signing or cached Swift.
+          cat > "$XCODE_XCCONFIG_FILE" <<'EOF'
+          CODE_SIGNING_ALLOWED = NO
+          CODE_SIGNING_REQUIRED = NO
+          COMPILATION_CACHE_ENABLE_CACHING = NO
+          SWIFT_ENABLE_COMPILE_CACHE = NO
+          SWIFT_USE_INTEGRATED_DRIVER = NO
+          EOF
+          flutter pub get
+          flutter build macos --release
+          flutter build ios --release --no-codesign
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          # Validate extraction and queries while default setup is still active.
+          # Unset this repository variable after switching to advanced setup.
+          upload: ${{ vars.CODEQL_VALIDATE_ONLY == 'true' && 'never' || 'always' }}
+          upload-database: ${{ vars.CODEQL_VALIDATE_ONLY != 'true' }}

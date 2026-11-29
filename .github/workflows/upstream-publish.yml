@@ -1,0 +1,81 @@
+name: upstream-publish
+
+# Fork-only. One guarded write to zavitax/mumbleway as the fork owner, through
+# the UPSTREAM_PAT secret (classic PAT, public_repo, with an expiry: fine-grained
+# tokens cannot open PRs in a public repo the owner is not a member of).
+# tools/upstream_publish.py holds the allow-list; this file adds the rate limit
+# and the log. Started by cloud sessions with workflow_dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: open_pr | comment | edit_body | open_issue
+        required: true
+        type: choice
+        options: [open_pr, comment, edit_body, open_issue]
+      number:
+        description: PR/issue number (comment, edit_body)
+        default: ''
+      branch:
+        description: fork branch (open_pr)
+        default: ''
+      title:
+        description: title, max 72 chars
+        default: ''
+      body:
+        description: body (Markdown)
+        default: ''
+
+concurrency:
+  group: upstream-state
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+  checks: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: At most 15 writes in 24 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d '24 hours ago' +%FT%TZ)
+          n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow upstream-publish.yml --limit 100 \
+                --json createdAt,conclusion --jq "[.[] | select(.createdAt > \"$since\" and .conclusion == \"success\")] | length")
+          echo "writes in the last 24h: $n"
+          [ "$n" -lt 15 ] || { echo "::error::rate limit: $n writes in 24h"; exit 1; }
+      - name: Publish
+        env:
+          UPSTREAM_PAT: ${{ secrets.UPSTREAM_PAT }}
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ inputs.action }}
+          NUMBER: ${{ inputs.number }}
+          BRANCH: ${{ inputs.branch }}
+          TITLE: ${{ inputs.title }}
+          BODY: ${{ inputs.body }}
+        run: python3 tools/upstream_publish.py | tee result.txt
+      - name: Log what was sent
+        if: always()
+        env:
+          ACTION: ${{ inputs.action }}
+          NUMBER: ${{ inputs.number }}
+          BRANCH: ${{ inputs.branch }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          [ -f result.txt ] || echo "no result" > result.txt
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          if git fetch -q origin upstream-state; then git worktree add -q st FETCH_HEAD; else git worktree add -q --orphan -b upstream-state st; fi
+          {
+            echo "## $(date -u +%FT%TZ) $ACTION #$NUMBER $BRANCH (run $GITHUB_RUN_ID)"
+            echo; echo "Title: $TITLE"; echo; echo '```'; cat result.txt; echo '```'; echo
+          } >> st/publish-log.md
+          cat result.txt >> "$GITHUB_STEP_SUMMARY"
+          cd st && git add -A && git commit -q -m "publish log: $ACTION" && git push -q origin HEAD:refs/heads/upstream-state

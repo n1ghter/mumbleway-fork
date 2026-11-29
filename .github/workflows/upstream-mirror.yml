@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: upstream-mirror
+  group: upstream-state
   cancel-in-progress: false
 
 permissions:

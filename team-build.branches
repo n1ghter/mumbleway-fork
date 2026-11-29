@@ -5,7 +5,7 @@ claude/project-thread-baelwz-bitrate
 claude/project-thread-j0anpv
 claude/project-thread-s7z5ty
 claude/project-thread-s7z5ty-udp
-claude/project-thread-s7z5ty-network
+# claude/project-thread-s7z5ty-network  (#16 closed upstream 28.11; conflicts with main)
 claude/project-thread-dechr1
 fix/bt-headset-reclaim
 claude/project-thread-5vllz9

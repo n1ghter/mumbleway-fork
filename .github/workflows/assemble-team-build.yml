@@ -11,7 +11,7 @@ on:
       push:
         description: 'Overwrite team-build with the result and start a build'
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: assemble-team-build

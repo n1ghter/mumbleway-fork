@@ -752,7 +752,13 @@ impl Session {
         ask_rights_for(&mut writer, state.self_channel(state.self_session)).await?;
 
         // From here the reader lives in its own task; see [`spawn_reader`].
-        let mut messages = spawn_reader(reader);
+        //
+        // The guard aborts that task however this connection ends. Without
+        // it, a link that died silently left the task parked in `recv()` on a
+        // socket that would never answer — and, holding the read half, it kept
+        // that socket open too: one task and one connection leaked per ping
+        // timeout, for as long as the app ran.
+        let (mut messages, _reader_task) = spawn_reader(reader);
         self.run_connected(&mut messages, &mut writer, &mut udp, voice_peer, &mut state)
             .await
     }
@@ -766,6 +772,19 @@ impl Session {
         voice_peer: Option<std::net::SocketAddr>,
         state: &mut LiveState,
     ) -> Result<DisconnectReason> {
+        // **Speech recorded while this session was not connected is thrown
+        // away, not sent.** The engine fans every frame out to every session
+        // whether or not it is up, and this channel is read only from here, so
+        // a session that was reconnecting, handshaking or idle has a queue full
+        // of frames from seconds or minutes ago — possibly words meant for
+        // another server. Sending them would play stale speech in a burst
+        // into whatever channel this server has us in.
+        let stale = discard_queued(&mut self.audio.outgoing);
+        if stale > 0 {
+            tracing::info!("dropped {stale} voice frames queued while not connected");
+        }
+        let mut was_silenced = state.server_silences_us();
+
         let mut ping_timer = tokio::time::interval(PING_INTERVAL);
         ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut health_timer = tokio::time::interval(Duration::from_secs(1));
@@ -882,7 +901,19 @@ impl Session {
                                 _ => false,
                             };
                             if !sent_over_udp {
+                                // A stalled TCP write lets the 64-frame queue
+                                // fill behind it; drop the backlog instead of
+                                // bursting 1.28 s of stale audio when it clears.
+                                let t0 = Instant::now();
                                 writer.send_tunnel(&packet.encode_outgoing()).await?;
+                                if t0.elapsed() >= Duration::from_millis(500) {
+                                    let dropped = discard_queued(&mut self.audio.outgoing);
+                                    if dropped > 0 {
+                                        tracing::warn!(
+                                            "TCP stalled; dropped {dropped} stale frames"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1104,6 +1135,18 @@ impl Session {
                     }
                 }
             }
+
+            // Frames captured while the server silenced us (or right as that
+            // lifts) may sit in the outgoing queue; drop them before the next
+            // select iteration can send them in a burst.
+            let silenced = state.server_silences_us();
+            if was_silenced && !silenced {
+                let dropped = discard_queued(&mut self.audio.outgoing);
+                if dropped > 0 {
+                    tracing::info!("dropped {dropped} voice frames queued while silenced");
+                }
+            }
+            was_silenced = silenced;
         }
     }
 
@@ -2377,9 +2420,21 @@ async fn send_hello(
     writer.send(MessageType::PluginDataTransmission, &m).await
 }
 
-fn spawn_reader(mut reader: ControlReader) -> mpsc::Receiver<Result<(u16, Vec<u8>)>> {
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Whole control messages, as the reader task delivers them.
+type Messages = mpsc::Receiver<Result<(u16, Vec<u8>)>>;
+
+fn spawn_reader(mut reader: ControlReader) -> (Messages, AbortOnDrop) {
     let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let result = reader.recv().await;
             let failed = result.is_err();
@@ -2388,7 +2443,16 @@ fn spawn_reader(mut reader: ControlReader) -> mpsc::Receiver<Result<(u16, Vec<u8
             }
         }
     });
-    rx
+    (rx, AbortOnDrop(task))
+}
+
+/// Empties a channel without waiting, returning how many items it held.
+fn discard_queued<T>(rx: &mut mpsc::Receiver<T>) -> usize {
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    n
 }
 
 /// Applies a decoded `CryptSetup` control message to `state`.
@@ -2655,5 +2719,69 @@ mod tests {
         apply_crypt_setup(&mut state, msg, Instant::now()).unwrap();
         assert_eq!(state.pending_decrypt_iv, Some(sn));
         assert!(!state.nonce_requested);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_guard_ends_a_task_stuck_forever() {
+        // The shape of the leak: a reader parked on a socket that will never
+        // answer. Only an abort can end it.
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        let task = tokio::spawn(async move {
+            let _keep = tx; // dropped only if the task ends
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop(task);
+        drop(guard);
+        let ended = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        assert_eq!(ended, Ok(None), "the task should have been aborted");
+    }
+
+    #[tokio::test]
+    async fn speech_queued_while_disconnected_is_discarded() {
+        // The engine's fan-out fills a disconnected session's queue to the
+        // brim; none of it may survive to the next connection.
+        let (tx, mut rx) = mpsc::channel::<(u64, Vec<u8>, bool)>(64);
+        for seq in 0..64 {
+            tx.try_send((seq, vec![0u8; 40], false)).unwrap();
+        }
+        assert_eq!(discard_queued(&mut rx), 64);
+        assert!(rx.try_recv().is_err());
+
+        // And the channel still works for what is said after connecting.
+        tx.try_send((64, vec![1u8; 40], false)).unwrap();
+        assert_eq!(rx.recv().await.map(|f| f.0), Some(64));
+    }
+
+    #[test]
+    fn discarding_an_empty_or_closed_queue_is_harmless() {
+        let (tx, mut rx) = mpsc::channel::<u8>(4);
+        assert_eq!(discard_queued(&mut rx), 0);
+        tx.try_send(1).unwrap();
+        drop(tx);
+        assert_eq!(discard_queued(&mut rx), 1);
+        assert_eq!(discard_queued(&mut rx), 0);
+    }
+
+    #[tokio::test]
+    async fn discard_queued_clears_pending_frames_and_leaves_channel_usable() {
+        let (tx, mut rx) = mpsc::channel::<(u64, Vec<u8>, bool)>(8);
+        for seq in 0..5 {
+            tx.try_send((seq, vec![0u8; 20], seq == 4)).unwrap();
+        }
+        assert_eq!(discard_queued(&mut rx), 5);
+        assert!(rx.try_recv().is_err());
+
+        // Subsequent frames flow through normally without stale backlog.
+        tx.send((5, vec![2u8; 20], false)).await.unwrap();
+        tx.send((6, vec![3u8; 20], true)).await.unwrap();
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.0, 5);
+        assert_eq!(first.1, vec![2u8; 20]);
+        assert!(!first.2);
+        let second = rx.recv().await.unwrap();
+        assert_eq!(second.0, 6);
+        assert_eq!(second.1, vec![3u8; 20]);
+        assert!(second.2);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -1530,35 +1530,46 @@ jobs:
 
           succeeded_stores=0
           submitted_stores=0
+          stores_with_assets=0
           store_artifacts=0
 
+          # The submit step's own outcome, independent of the job's later
+          # steps and of whether its asset reached this job.
           if [ "$PLAY_RESULT" = "success" ]; then
             succeeded_stores=$((succeeded_stores + 1))
-            if [ "$PLAY_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-play-bundle ]; then
-              copied=0
-              while IFS= read -r -d '' f; do
-                cp "$f" release/
-                copied=$((copied + 1))
-                store_artifacts=$((store_artifacts + 1))
-              done < <(find artifacts/mumbleway-play-bundle -type f -name '*.aab' -print0)
-              if [ "$copied" -gt 0 ]; then
-                submitted_stores=$((submitted_stores + 1))
-              fi
+          fi
+          if [ "$PLAY_SUBMITTED" = "true" ]; then
+            submitted_stores=$((submitted_stores + 1))
+          fi
+          if [ "$PLAY_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-play-bundle ]; then
+            copied=0
+            while IFS= read -r -d '' f; do
+              cp "$f" release/
+              copied=$((copied + 1))
+              store_artifacts=$((store_artifacts + 1))
+            done < <(find artifacts/mumbleway-play-bundle -type f -name '*.aab' -print0)
+            if [ "$copied" -gt 0 ]; then
+              stores_with_assets=$((stores_with_assets + 1))
             fi
           fi
 
+          # The submit step's own outcome, independent of the job's later
+          # steps and of whether its asset reached this job.
           if [ "$IOS_RESULT" = "success" ]; then
             succeeded_stores=$((succeeded_stores + 1))
-            if [ "$IOS_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-ios-ipa ]; then
-              copied=0
-              while IFS= read -r -d '' f; do
-                cp "$f" release/
-                copied=$((copied + 1))
-                store_artifacts=$((store_artifacts + 1))
-              done < <(find artifacts/mumbleway-ios-ipa -type f -name '*.ipa' -print0)
-              if [ "$copied" -gt 0 ]; then
-                submitted_stores=$((submitted_stores + 1))
-              fi
+          fi
+          if [ "$IOS_SUBMITTED" = "true" ]; then
+            submitted_stores=$((submitted_stores + 1))
+          fi
+          if [ "$IOS_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-ios-ipa ]; then
+            copied=0
+            while IFS= read -r -d '' f; do
+              cp "$f" release/
+              copied=$((copied + 1))
+              store_artifacts=$((store_artifacts + 1))
+            done < <(find artifacts/mumbleway-ios-ipa -type f -name '*.ipa' -print0)
+            if [ "$copied" -gt 0 ]; then
+              stores_with_assets=$((stores_with_assets + 1))
             fi
           fi
 
@@ -1577,35 +1588,45 @@ jobs:
             done
           )
 
+          # The submit step's own outcome, independent of the job's later
+          # steps and of whether its asset reached this job.
           if [ "$MSIX_RESULT" = "success" ]; then
             succeeded_stores=$((succeeded_stores + 1))
-            # The `.msix` is attached only when Microsoft Store submission
-            # actually succeeded.
-            if [ "$MSIX_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-windows-msix ]; then
-              copied=0
-              while IFS= read -r -d '' f; do
-                cp "$f" release/
-                copied=$((copied + 1))
-                store_artifacts=$((store_artifacts + 1))
-              done < <(find artifacts/mumbleway-windows-msix -type f -name '*.msix' -print0)
-              if [ "$copied" -gt 0 ]; then
-                submitted_stores=$((submitted_stores + 1))
-              fi
+          fi
+          if [ "$MSIX_SUBMITTED" = "true" ]; then
+            submitted_stores=$((submitted_stores + 1))
+          fi
+          # The `.msix` is attached only when Microsoft Store submission
+          # actually succeeded.
+          if [ "$MSIX_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-windows-msix ]; then
+            copied=0
+            while IFS= read -r -d '' f; do
+              cp "$f" release/
+              copied=$((copied + 1))
+              store_artifacts=$((store_artifacts + 1))
+            done < <(find artifacts/mumbleway-windows-msix -type f -name '*.msix' -print0)
+            if [ "$copied" -gt 0 ]; then
+              stores_with_assets=$((stores_with_assets + 1))
             fi
           fi
 
+          # The submit step's own outcome, independent of the job's later
+          # steps and of whether its asset reached this job.
           if [ "$MAC_RESULT" = "success" ]; then
             succeeded_stores=$((succeeded_stores + 1))
-            if [ "$MAC_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-macos-pkg ]; then
-              copied=0
-              while IFS= read -r -d '' f; do
-                cp "$f" release/
-                copied=$((copied + 1))
-                store_artifacts=$((store_artifacts + 1))
-              done < <(find artifacts/mumbleway-macos-pkg -type f -name '*.pkg' -print0)
-              if [ "$copied" -gt 0 ]; then
-                submitted_stores=$((submitted_stores + 1))
-              fi
+          fi
+          if [ "$MAC_SUBMITTED" = "true" ]; then
+            submitted_stores=$((submitted_stores + 1))
+          fi
+          if [ "$MAC_SUBMITTED" = "true" ] && [ -d artifacts/mumbleway-macos-pkg ]; then
+            copied=0
+            while IFS= read -r -d '' f; do
+              cp "$f" release/
+              copied=$((copied + 1))
+              store_artifacts=$((store_artifacts + 1))
+            done < <(find artifacts/mumbleway-macos-pkg -type f -name '*.pkg' -print0)
+            if [ "$copied" -gt 0 ]; then
+              stores_with_assets=$((stores_with_assets + 1))
             fi
           fi
 
@@ -1623,6 +1644,7 @@ jobs:
           echo "succeeded_stores=$succeeded_stores" >> "$GITHUB_OUTPUT"
           echo "submitted_stores=$submitted_stores" >> "$GITHUB_OUTPUT"
           echo "store_artifacts=$store_artifacts" >> "$GITHUB_OUTPUT"
+          echo "stores_with_assets=$stores_with_assets" >> "$GITHUB_OUTPUT"
           echo "direct_artifacts=$direct_artifacts" >> "$GITHUB_OUTPUT"
 
           if [ "$count" -eq 0 ]; then
@@ -1630,13 +1652,15 @@ jobs:
             exit 1
           fi
 
-          if [ "$submitted_stores" -eq 4 ]; then
+          # Every store submitted and every store's package attached: a store
+          # that took the upload but whose asset is missing still drafts.
+          if [ "$submitted_stores" -eq 4 ] && [ "$stores_with_assets" -eq 4 ]; then
             echo "draft=false" >> "$GITHUB_OUTPUT"
             echo "make_latest=true" >> "$GITHUB_OUTPUT"
           else
             echo "draft=true" >> "$GITHUB_OUTPUT"
             echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Only $submitted_stores of 4 store submissions succeeded (succeeded_stores=$succeeded_stores, store_artifacts=$store_artifacts); staging GitHub release as a draft."
+            echo "::warning::Only $submitted_stores of 4 store submissions succeeded (succeeded_stores=$succeeded_stores, stores_with_assets=$stores_with_assets, store_artifacts=$store_artifacts); staging GitHub release as a draft."
           fi
 
       - name: Write the changelog
@@ -1654,11 +1678,16 @@ jobs:
           SUBMITTED_STORES: ${{ steps.collect.outputs.submitted_stores }}
         run: |
           set -euo pipefail
+          # What reached the store, from the submit step's own output: a job
+          # can upload successfully and fail afterwards (an artifact upload,
+          # say), and that upload is still live in the store.
           describe_store() {
             local result="$1"
             local submitted="$2"
-            if [ "$result" = "success" ] && [ "$submitted" = "true" ]; then
+            if [ "$submitted" = "true" ] && [ "$result" = "success" ]; then
               echo "Submitted"
+            elif [ "$submitted" = "true" ]; then
+              echo "Submitted (job failed after the upload)"
             elif [ "$result" = "success" ]; then
               echo "Not submitted (skipped)"
             else

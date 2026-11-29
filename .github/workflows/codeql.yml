@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep in step with build.yml: both native builds are launched by Flutter.
+  # Keep in step with build.yml: these projects depend on Flutter tooling.
   FLUTTER_VERSION: '3.44.8'
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
           - { language: ruby,                  runner: ubuntu-latest, build-mode: none }
           - { language: rust,                  runner: ubuntu-latest, build-mode: none }
           - { language: java-kotlin,           runner: ubuntu-latest, build-mode: manual }
-          - { language: swift,                 runner: macos-latest,  build-mode: manual }
+          - { language: swift,                 runner: macos-26,      build-mode: manual }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,7 +77,16 @@ jobs:
       - if: matrix.language == 'swift'
         run: rustup target add aarch64-apple-ios
 
+      - name: Generate Flutter files and install Apple dependencies
+        if: matrix.language == 'swift'
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build macos --release --config-only
+          flutter build ios --release --no-codesign --config-only
+
       - uses: github/codeql-action/init@v4
+        id: codeql
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -96,26 +105,33 @@ jobs:
             exit 1
           fi
 
-      - name: Compile macOS and iOS Swift through Flutter
+      - name: Trace the macOS and iOS Swift builds
         if: matrix.language == 'swift'
         working-directory: app
+        shell: bash
         env:
           IPHONEOS_DEPLOYMENT_TARGET: '15.0'
-          XCODE_XCCONFIG_FILE: ${{ runner.temp }}/codeql-swift.xcconfig
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
         run: |
-          # Flutter generates FlutterGeneratedPluginSwiftPackage before invoking
-          # Xcode. Bare xcodebuild cannot build a clean checkout. Use CodeQL's
-          # Xcode autobuild settings for tracing without signing or cached Swift.
-          cat > "$XCODE_XCCONFIG_FILE" <<'EOF'
-          CODE_SIGNING_ALLOWED = NO
-          CODE_SIGNING_REQUIRED = NO
-          COMPILATION_CACHE_ENABLE_CACHING = NO
-          SWIFT_ENABLE_COMPILE_CACHE = NO
-          SWIFT_USE_INTEGRATED_DRIVER = NO
-          EOF
-          flutter pub get
-          flutter build macos --release
-          flutter build ios --release --no-codesign
+          # Building through Flutter succeeded but produced no Swift extraction.
+          # Trace the real Xcode executable, not Flutter or the system shim.
+          xcodebuild="$(xcode-select -p)/usr/bin/xcodebuild"
+          "$xcodebuild" -version
+          settings=(
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+            COMPILER_INDEX_STORE_ENABLE=NO COMPILATION_CACHE_ENABLE_CACHING=NO
+            SWIFT_ENABLE_COMPILE_CACHE=NO SWIFT_USE_INTEGRATED_DRIVER=NO
+          )
+          "$CODEQL" database trace-command --working-dir="$PWD/macos" \
+            -- "$CODEQL_EXTRACTOR_SWIFT_WIP_DATABASE" "$xcodebuild" build -quiet \
+            -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination "platform=macOS,arch=$(uname -m)" ONLY_ACTIVE_ARCH=YES \
+            -derivedDataPath "$PWD/build/macos" "${settings[@]}"
+          "$CODEQL" database trace-command --working-dir="$PWD/ios" \
+            -- "$CODEQL_EXTRACTOR_SWIFT_WIP_DATABASE" "$xcodebuild" build -quiet \
+            -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            BUILD_DIR="$PWD/build/ios" "${settings[@]}"
 
       - uses: github/codeql-action/analyze@v4
         with:

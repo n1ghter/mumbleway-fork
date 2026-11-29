@@ -1,4 +1,7 @@
 # team-build = upstream main + these, in order. A line is a fork branch name, or "pick <sha>" for an
+# Integration-only commits from the hand-built team-build (fd6c4b2..fad2486) are
+# retired: team-build.yml now comes from this branch, and TEAM-BUILD.md lists what
+# is in a build and what is missing.
 # integration-only commit. Branches whose upstream PR is merged are skipped automatically.
 claude/project-thread-s7z5ty-reader
 claude/project-thread-baelwz-bitrate
@@ -25,9 +28,9 @@ fix/ios-resume-session-rebuilt
 feat/desktop-global-hotkey
 fix/secure-password-storage
 docs/fix-drift-licences-and-release-gate
-pick fd6c4b2
-pick dd5cb54
-pick e7d6dde
-pick 4b1f249
-pick ea463d8
-pick fad2486
+# pick fd6c4b2
+# pick dd5cb54
+# pick e7d6dde
+# pick 4b1f249
+# pick ea463d8
+# pick fad2486

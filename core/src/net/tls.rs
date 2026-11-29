@@ -162,23 +162,89 @@ impl Identity {
     ///
     /// The identity is what a Mumble server ties registration to, so losing it
     /// means losing registered-user status — it is created once and kept.
+    ///
+    /// Three things this used to get wrong, each of which cost a rider either
+    /// the identity or every connection:
+    ///
+    /// - **A pair that does not load was returned anyway.** A truncated or
+    ///   garbled key passed the "not empty" check, and every connection after
+    ///   that failed in the TLS setup with no way out short of reinstalling.
+    ///   The pair is now checked the way a connection would use it — parsed,
+    ///   and the key matched against the certificate — before it is trusted.
+    /// - **A broken pair was overwritten.** With one half missing or empty, the
+    ///   other half was replaced in place, so whatever was left of the old
+    ///   identity was gone. Unusable files are now moved aside under a
+    ///   `.broken-<unix seconds>` suffix before a new pair is written, so
+    ///   nothing that might be recovered by hand is ever destroyed.
+    /// - **The files were written in place, readable by everyone.** A crash or
+    ///   power loss mid-write leaves a truncated file, and `std::fs::write`
+    ///   creates the key with the umask's permissions (0644 on most desktops).
+    ///   Each file is now written to a temporary name, flushed to disk and
+    ///   renamed over, and on Unix the key is created 0600.
     pub fn load_or_create(dir: &std::path::Path, common_name: &str) -> Result<Self> {
-        let cert_path = dir.join("identity.crt");
-        let key_path = dir.join("identity.key");
+        let cert_path = dir.join(IDENTITY_CERT_FILE);
+        let key_path = dir.join(IDENTITY_KEY_FILE);
 
-        if cert_path.exists() && key_path.exists() {
-            let cert_pem = std::fs::read_to_string(&cert_path)?;
-            let key_pem = std::fs::read_to_string(&key_path)?;
-            if !cert_pem.trim().is_empty() && !key_pem.trim().is_empty() {
-                return Ok(Self { cert_pem, key_pem });
+        // One process at a time, reading included: two starts sharing a
+        // profile (a portable build launched twice) could otherwise each
+        // write half of a different pair, or one could read the other's
+        // half-written pair, find it unusable and move it aside.
+        std::fs::create_dir_all(dir)?;
+        let _lock = IdentityLock::acquire(dir)?;
+
+        let cert = read_if_present(&cert_path)?;
+        let key = read_if_present(&key_path)?;
+        if let (Some(Some(cert_pem)), Some(Some(key_pem))) = (&cert, &key) {
+            let id = Self {
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+            };
+            match id.check() {
+                Ok(()) => {
+                    restrict_to_owner(&key_path);
+                    return Ok(id);
+                }
+                Err(e) => tracing::warn!("client identity in {} is unusable: {e}", dir.display()),
+            }
+        } else if cert.is_some() || key.is_some() {
+            tracing::warn!(
+                "client identity in {} is incomplete; replacing it",
+                dir.display()
+            );
+        }
+
+        // Whatever is there cannot be used. Keep it, under another name.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for (path, present) in [(&cert_path, cert.is_some()), (&key_path, key.is_some())] {
+            if present {
+                let aside = broken_name(path, stamp);
+                std::fs::rename(path, &aside)?;
+                if path == &key_path {
+                    // Kept for recovery, so still a private key: a rename
+                    // keeps whatever mode an older build left it with.
+                    restrict_to_owner(&aside);
+                }
+                tracing::warn!("kept the unusable file as {}", aside.display());
             }
         }
 
         std::fs::create_dir_all(dir)?;
         let id = Self::generate(common_name)?;
-        std::fs::write(&cert_path, &id.cert_pem)?;
-        std::fs::write(&key_path, &id.key_pem)?;
+        // The key goes first: a pair is only loaded when both files are there,
+        // so a crash between the two renames leaves a lone key, which the next
+        // start moves aside like any other incomplete pair.
+        write_atomically(&key_path, id.key_pem.as_bytes(), true)?;
+        write_atomically(&cert_path, id.cert_pem.as_bytes(), false)?;
         Ok(id)
+    }
+
+    /// Fails if a connection could not present this identity: either half
+    /// does not parse, or the key does not belong to the certificate.
+    fn check(&self) -> Result<()> {
+        client_config(Some(self), TrustPolicy::AcceptAny).map(|_| ())
     }
 
     fn to_rustls(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -193,6 +259,152 @@ impl Identity {
             .ok_or_else(|| CoreError::Tls("identity key was empty".into()))?;
         Ok((certs, key))
     }
+}
+
+const IDENTITY_CERT_FILE: &str = "identity.crt";
+const IDENTITY_KEY_FILE: &str = "identity.key";
+
+/// `Ok(None)` when the file is absent, `Ok(Some(None))` when it is there but
+/// is not usable text (empty, or not UTF-8), and an error only when it could
+/// not be read at all — a permission problem must not look like a missing
+/// identity, or the next step would replace one that is merely unreadable.
+fn read_if_present(path: &std::path::Path) -> Result<Option<Option<String>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            String::from_utf8(bytes)
+                .ok()
+                .filter(|text| !text.trim().is_empty()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn broken_name(path: &std::path::Path, stamp: u64) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".broken-{stamp}"));
+    let mut aside = path.with_file_name(&name);
+    // Two failures in the same second must not overwrite the first one kept.
+    let mut n = 1;
+    while aside.exists() {
+        let mut numbered = name.clone();
+        numbered.push(format!("-{n}"));
+        aside = path.with_file_name(numbered);
+        n += 1;
+    }
+    aside
+}
+
+/// Writes `bytes` to a temporary file beside `path`, flushes it to disk and
+/// renames it over `path`, so a reader sees the old file or the whole new one
+/// and never a truncated one. `secret` creates the file readable by its owner
+/// only, on the platforms where that is a file mode.
+fn write_atomically(path: &std::path::Path, bytes: &[u8], secret: bool) -> Result<()> {
+    use std::io::Write;
+
+    // A name of its own for every write, created fresh: no other writer can
+    // share it, and a temporary left by an interrupted write is never reused
+    // (a mode applies only when a file is created, so reusing one left 0644
+    // would hand the key that mode).
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.{n}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+
+    // The rename itself is only durable once the directory is flushed. Not
+    // every platform can open a directory for that, so this is best effort.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Exclusive use of an identity directory, held by a lock file that is created
+/// atomically and removed on drop. A lock older than [`IDENTITY_LOCK_STALE`]
+/// was left by a process that died holding it, and is taken over.
+struct IdentityLock {
+    path: std::path::PathBuf,
+}
+
+const IDENTITY_LOCK_FILE: &str = "identity.lock";
+const IDENTITY_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+const IDENTITY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl IdentityLock {
+    fn acquire(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join(IDENTITY_LOCK_FILE);
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > IDENTITY_LOCK_STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if started.elapsed() > IDENTITY_LOCK_WAIT {
+                        return Err(CoreError::Tls(format!(
+                            "another MumbleWay is still setting up the identity in {}",
+                            dir.display()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for IdentityLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Tightens an existing key written by an older build with the umask's
+/// permissions. Best effort: a key that works is not discarded over its mode.
+fn restrict_to_owner(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Builds a `ClientConfig` for a Mumble control connection.
@@ -254,6 +466,185 @@ mod tests {
             "identity must persist, or server-side registration breaks"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A fresh directory per test, so tests running in parallel never share
+    /// an identity.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mumbleway-id-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Every file in `dir` whose name starts with `prefix`, sorted.
+    fn files_starting(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_truncated_key_is_kept_aside_and_replaced() {
+        let dir = scratch_dir("truncated");
+        let first = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let half = &first.key_pem[..first.key_pem.len() / 2];
+        std::fs::write(dir.join("identity.key"), half).unwrap();
+
+        let second = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert!(second.check().is_ok(), "the replacement must be usable");
+        assert_ne!(second.cert_pem, first.cert_pem);
+
+        let kept = files_starting(&dir, "identity.key.broken-");
+        assert_eq!(kept.len(), 1, "the broken key is kept, not deleted");
+        assert_eq!(std::fs::read_to_string(dir.join(&kept[0])).unwrap(), half);
+        assert_eq!(files_starting(&dir, "identity.crt.broken-").len(), 1);
+
+        // And the new pair is what loads from now on.
+        let third = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert_eq!(third.cert_pem, second.cert_pem);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_lone_half_is_never_overwritten() {
+        let dir = scratch_dir("lone");
+        let first = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        std::fs::remove_file(dir.join("identity.crt")).unwrap();
+
+        let second = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert_ne!(second.key_pem, first.key_pem);
+        let kept = files_starting(&dir, "identity.key.broken-");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&kept[0])).unwrap(),
+            first.key_pem,
+            "the surviving half of the old identity must still exist"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_from_another_identity_is_not_trusted() {
+        let dir = scratch_dir("mismatch");
+        let first = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let other = Identity::generate("other").unwrap();
+        std::fs::write(dir.join("identity.key"), &other.key_pem).unwrap();
+        assert!(Identity {
+            cert_pem: first.cert_pem.clone(),
+            key_pem: other.key_pem.clone(),
+        }
+        .check()
+        .is_err());
+
+        let second = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert!(second.check().is_ok());
+        assert_ne!(second.cert_pem, first.cert_pem);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn writing_leaves_no_temporary_files() {
+        let dir = scratch_dir("tmp");
+        Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert_eq!(
+            files_starting(&dir, "identity"),
+            vec!["identity.crt".to_string(), "identity.key".to_string()]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_starts_on_an_empty_directory_agree_on_one_identity() {
+        let dir = scratch_dir("race");
+        let starts: Vec<_> = (0..4)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || Identity::load_or_create(&dir, "MumbleWay").unwrap())
+            })
+            .collect();
+        let ids: Vec<Identity> = starts.into_iter().map(|h| h.join().unwrap()).collect();
+        for id in &ids[1..] {
+            assert_eq!(
+                id.cert_pem, ids[0].cert_pem,
+                "starts made different identities"
+            );
+            assert_eq!(id.key_pem, ids[0].key_pem);
+        }
+        // What is on disk is that one, complete and matching.
+        let again = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert_eq!(again.cert_pem, ids[0].cert_pem);
+        assert!(files_starting(&dir, "identity.key.broken-").is_empty());
+        assert!(files_starting(&dir, "identity.crt.broken-").is_empty());
+        assert!(
+            !dir.join("identity.lock").exists(),
+            "the lock was left behind"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stale_lock_from_a_dead_process_is_taken_over() {
+        let dir = scratch_dir("stale");
+        let lock = dir.join("identity.lock");
+        std::fs::write(&lock, b"").unwrap();
+        let old = std::time::SystemTime::now() - IDENTITY_LOCK_STALE * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_kept_aside_stays_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("aside-mode");
+        let first = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let key = dir.join("identity.key");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Only the certificate is unusable; the key is kept aside.
+        std::fs::write(dir.join("identity.crt"), b"not a certificate").unwrap();
+
+        Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let kept = files_starting(&dir, "identity.key.broken-");
+        assert_eq!(kept.len(), 1);
+        let aside = dir.join(&kept[0]);
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), first.key_pem);
+        let mode = std::fs::metadata(&aside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "the kept private key became readable by others"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("mode");
+        Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let key = dir.join("identity.key");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&key), 0o600);
+
+        // A key left 0644 by an older build is tightened, not replaced.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::read_to_string(&key).unwrap();
+        Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        assert_eq!(mode(&key), 0o600);
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), before);
         std::fs::remove_dir_all(&dir).ok();
     }
 

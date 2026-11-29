@@ -24,6 +24,7 @@ import '../services/engine_log.dart';
 import '../services/overlay.dart';
 import '../services/power.dart';
 import '../services/proxy.dart';
+import '../services/secret_store.dart';
 import '../services/server_proxy.dart';
 import '../services/store_links.dart';
 import '../src/rust/api/mumbleway.dart';
@@ -649,6 +650,7 @@ class AppState extends ChangeNotifier {
   static const _prefsDeleted = 'mumbleway.deletedServers';
   static const _prefsSuggestedName = 'mumbleway.suggestedName';
   static const _prefsSuggestedNameGenerated = 'mumbleway.suggestedNameGenerated';
+  static const _secretServerPrefix = 'server:';
 
   /// Languages the interface is available in.
   static const supportedLocales = [Locale('en'), Locale('ru')];
@@ -658,6 +660,16 @@ class AppState extends ChangeNotifier {
 
   final List<SavedServer> servers = [];
   final Map<String, ServerRuntime> runtimes = {};
+  final Map<String, String> _storedServerSecrets = {};
+  final Set<String> _pendingSecretDeletes = {};
+
+  /// Passwords found in preferences at load that have not reached the store
+  /// yet — from before migration, or from a platform run with no store. Only
+  /// these may stay in preferences while a store exists; see [_persist].
+  final Map<String, String> _legacyPlaintext = {};
+  static const _prefsPendingSecretDeletes = 'mumbleway.pendingSecretDeletes';
+  bool _secretsLoaded = false;
+  bool _probedSecrets = false;
 
   StreamSubscription<AppEvent>? _events;
   Timer? _pingTimer;
@@ -1411,7 +1423,17 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _loadServers(SharedPreferences prefs) async {
+  /// Reads saved servers and migrates any legacy plaintext passwords into
+  /// [SecretStore], without registering them in the Rust engine.
+  @visibleForTesting
+  Future<void> loadServersForTesting() async {
+    await _loadServers(await SharedPreferences.getInstance(), register: false);
+  }
+
+  Future<void> _loadServers(
+    SharedPreferences prefs, {
+    bool register = true,
+  }) async {
     _deleted
       ..clear()
       ..addAll(_decodeTombstones(prefs.getString(_prefsDeleted)));
@@ -1420,19 +1442,79 @@ class AppState extends ChangeNotifier {
       ..addAll(_decodeTombstones(prefs.getString(_prefsSettingStamps)));
     _publishedSettings = _syncedSettings();
 
-    final raw = prefs.getStringList(_prefsKey) ?? const [];
-    servers
+    final secrets = await SecretStore.instance.readAll();
+    final secretAvailable =
+        SecretStore.instance.isAvailable && !SecretStore.instance.lastReadFailed;
+    _storedServerSecrets.clear();
+    _pendingSecretDeletes
       ..clear()
-      ..addAll(
-        raw.map(
-          (s) => SavedServer.fromJson(jsonDecode(s) as Map<String, dynamic>),
-        ),
-      );
+      // Clears that could not reach the store survive a restart, so a
+      // password the rider removed cannot come back from the store.
+      ..addAll(prefs.getStringList(_prefsPendingSecretDeletes) ?? const []);
+    _probedSecrets = true;
+    _secretsLoaded = secretAvailable;
+    if (secretAvailable) {
+      for (final e in secrets.entries) {
+        if (e.key.startsWith(_secretServerPrefix)) {
+          _storedServerSecrets[e.key.substring(_secretServerPrefix.length)] =
+              e.value;
+        }
+      }
+    }
 
-    await _repairEscapedNames(prefs);
+    final raw = prefs.getStringList(_prefsKey) ?? const [];
+    _legacyPlaintext.clear();
+    final toMigrate = <String, String>{};
+    var stripLegacyPasswords = false;
+    servers.clear();
+    for (final item in raw) {
+      final json = jsonDecode(item) as Map<String, dynamic>;
+      var s = SavedServer.fromJson(json);
+      if ((s.password ?? '').isNotEmpty) _legacyPlaintext[s.localId] = s.password!;
+      if (secretAvailable) {
+        if (json.containsKey('password')) {
+          stripLegacyPasswords = true;
+        }
+        final storedPw = _storedServerSecrets[s.localId];
+        if ((s.password ?? '').isNotEmpty) {
+          // A password still in preferences is the newest one: a successful
+          // write to the store strips it, so it is only here when that write
+          // failed (or before migration). It wins over the store's copy.
+          if (storedPw != s.password) toMigrate[s.localId] = s.password!;
+        } else if (storedPw != null &&
+            storedPw.isNotEmpty &&
+            // Cleared, but the store's copy could not be deleted yet.
+            !_pendingSecretDeletes.contains(s.localId)) {
+          s = s.copyWith(password: storedPw);
+        }
+      }
+      servers.add(s);
+    }
 
-    for (final s in servers.take(maxServers)) {
-      await _register(s);
+    if (secretAvailable && toMigrate.isNotEmpty) {
+      final ok = await SecretStore.instance.writeAll({
+        for (final e in toMigrate.entries) '$_secretServerPrefix${e.key}': e.value,
+      });
+      if (ok) {
+        _storedServerSecrets.addAll(toMigrate);
+        _pendingSecretDeletes.removeAll(toMigrate.keys);
+      } else {
+        stripLegacyPasswords = false;
+      }
+    }
+
+    final namesChanged = await _repairEscapedNames(prefs);
+    final retryDeletes = secretAvailable && _pendingSecretDeletes.isNotEmpty;
+    if ((secretAvailable && stripLegacyPasswords) ||
+        namesChanged ||
+        retryDeletes) {
+      await _persist(publish: false);
+    }
+
+    if (register) {
+      for (final s in servers.take(maxServers)) {
+        await _register(s);
+      }
     }
   }
 
@@ -1448,8 +1530,8 @@ class AppState extends ChangeNotifier {
   /// Once, guarded by a flag, rather than on every load. A rider who genuinely
   /// wants `&amp;` in a name they typed themselves is entitled to keep it, and
   /// a repair that ran forever would take it away every time.
-  Future<void> _repairEscapedNames(SharedPreferences prefs) async {
-    if (prefs.getBool(_prefsNamesRepaired) ?? false) return;
+  Future<bool> _repairEscapedNames(SharedPreferences prefs) async {
+    if (prefs.getBool(_prefsNamesRepaired) ?? false) return false;
 
     var changed = false;
     for (var i = 0; i < servers.length; i++) {
@@ -1464,7 +1546,7 @@ class AppState extends ChangeNotifier {
     }
 
     await prefs.setBool(_prefsNamesRepaired, true);
-    if (changed) await _persist(publish: false);
+    return changed;
   }
 
   /// Saves to disk and, unless told otherwise, queues an upload.
@@ -1475,11 +1557,123 @@ class AppState extends ChangeNotifier {
   Future<void> _persist({bool publish = true}) async {
     _stampChangedSettings();
     final prefs = await SharedPreferences.getInstance();
+
+    if (!_secretsLoaded && !_probedSecrets) {
+      _probedSecrets = true;
+      final existing = await SecretStore.instance.readAll();
+      if (SecretStore.instance.isAvailable &&
+          !SecretStore.instance.lastReadFailed) {
+        _secretsLoaded = true;
+        for (final e in existing.entries) {
+          if (e.key.startsWith(_secretServerPrefix)) {
+            _storedServerSecrets[e.key.substring(_secretServerPrefix.length)] =
+                e.value;
+          }
+        }
+      }
+    }
+
+    final readFailed = !_secretsLoaded && SecretStore.instance.lastReadFailed;
+    var writeOk = SecretStore.instance.isAvailable && !readFailed;
+    var deleteOk = writeOk;
+    if (!readFailed) {
+      final toWrite = <String, String>{};
+      final toDelete = <String>{};
+      for (final s in servers) {
+        final pw = s.password;
+        if (pw != null && pw.isNotEmpty) {
+          if (!_secretsLoaded || _storedServerSecrets[s.localId] != pw) {
+            toWrite['$_secretServerPrefix${s.localId}'] = pw;
+          }
+        } else if (_storedServerSecrets.containsKey(s.localId) ||
+            _pendingSecretDeletes.contains(s.localId)) {
+          toDelete.add('$_secretServerPrefix${s.localId}');
+        }
+      }
+      for (final id in _storedServerSecrets.keys) {
+        if (!servers.any((s) => s.localId == id)) {
+          toDelete.add('$_secretServerPrefix$id');
+        }
+      }
+      for (final id in _pendingSecretDeletes) {
+        if (!servers.any(
+          (s) => s.localId == id && (s.password ?? '').isNotEmpty,
+        )) {
+          toDelete.add('$_secretServerPrefix$id');
+        }
+      }
+
+      if (toWrite.isNotEmpty) {
+        writeOk = await SecretStore.instance.writeAll(toWrite);
+      }
+      if (writeOk) {
+        for (final e in toWrite.entries) {
+          final id = e.key.substring(_secretServerPrefix.length);
+          _storedServerSecrets[id] = e.value;
+          // A new password replaces the clear that was waiting to happen.
+          _pendingSecretDeletes.remove(id);
+        }
+      }
+      deleteOk = writeOk;
+      if (toDelete.isNotEmpty && (writeOk || !_secretsLoaded)) {
+        deleteOk = await SecretStore.instance.deleteKeys(toDelete.toList());
+        if (deleteOk) {
+          for (final k in toDelete) {
+            final id = k.substring(_secretServerPrefix.length);
+            _storedServerSecrets.remove(id);
+            _pendingSecretDeletes.remove(id);
+          }
+        }
+      }
+      if (toDelete.isNotEmpty && !deleteOk) {
+        writeOk = false;
+      }
+    }
+    // Per entry: which passwords may stay in preferences.
+    //
+    // * In the store already — never in preferences.
+    // * No store on this platform — preferences are the only place there is.
+    // * A store that refused, or could not be read — only a password that was
+    //   already in preferences from before migration stays there. A password
+    //   the rider has just entered is **not** written to backup-eligible
+    //   preferences in the clear: it is kept in memory for this run, retried
+    //   on the next save, and reported. Its older copy in the store is marked
+    //   for deletion, so a restart cannot quietly bring back the password the
+    //   rider replaced.
+    final storeAbsent = !SecretStore.instance.isAvailable;
+    final keepInPrefs = <String>{};
+    for (final s in servers) {
+      final pw = s.password;
+      if (pw == null || pw.isEmpty) continue;
+      if (_secretsLoaded && _storedServerSecrets[s.localId] == pw) {
+        _legacyPlaintext.remove(s.localId);
+        continue;
+      }
+      if (storeAbsent || _legacyPlaintext[s.localId] == pw) {
+        keepInPrefs.add(s.localId);
+        continue;
+      }
+      _pendingSecretDeletes.add(s.localId);
+      SecretStore.instance.noteUnsaved();
+    }
+    if (_pendingSecretDeletes.isEmpty) {
+      await prefs.remove(_prefsPendingSecretDeletes);
+    } else {
+      await prefs.setStringList(
+        _prefsPendingSecretDeletes,
+        _pendingSecretDeletes.toList(),
+      );
+    }
+
     await prefs.setString(_prefsDeleted, jsonEncode(_deleted));
     await prefs.setString(_prefsSettingStamps, jsonEncode(_settingStamps));
     await prefs.setStringList(
       _prefsKey,
-      servers.map((s) => jsonEncode(s.toJson())).toList(),
+      servers.map((s) {
+        final json = s.toJson();
+        if (!keepInPrefs.contains(s.localId)) json.remove('password');
+        return jsonEncode(json);
+      }).toList(),
     );
     await prefs.setInt(_prefsNoise, noise.index);
     await prefs.setInt(_prefsMic, micMode.index);
@@ -1616,6 +1810,10 @@ class AppState extends ChangeNotifier {
     // it is saved.
     if (!canModifyServer(updated.id)) return _strings.serverBusyChange;
 
+    if ((servers[index].password ?? '').isNotEmpty &&
+        (updated.password ?? '').isEmpty) {
+      _pendingSecretDeletes.add(updated.localId);
+    }
     servers[index] = updated.stamped();
     await _persist();
 
@@ -2299,6 +2497,7 @@ class AppState extends ChangeNotifier {
     // Recorded before the entry goes, so the other devices are told it was
     // deleted rather than left to notice it missing and put it back.
     _deleted[id] = DateTime.now().millisecondsSinceEpoch;
+    _pendingSecretDeletes.add(id);
     servers.removeWhere((s) => s.id == id);
     _deregister(id);
     try {

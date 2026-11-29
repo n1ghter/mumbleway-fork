@@ -22,6 +22,7 @@ import '../services/cloud_sync.dart';
 import '../services/device_identity.dart';
 import '../services/engine_log.dart';
 import '../services/overlay.dart';
+import '../services/network_watch.dart';
 import '../services/power.dart';
 import '../services/proxy.dart';
 import '../services/server_proxy.dart';
@@ -661,6 +662,7 @@ class AppState extends ChangeNotifier {
 
   StreamSubscription<AppEvent>? _events;
   Timer? _pingTimer;
+  NetworkWatch? _network;
 
   bool _ready = false;
   String? _startupError;
@@ -1235,6 +1237,18 @@ class AppState extends ChangeNotifier {
           notifyListeners();
         },
       );
+
+      // A network change makes every connected session ping its server at
+      // once, so a link that died with the old network is noticed in a
+      // round trip rather than at the next keepalive. Never a connection:
+      // reconnecting sessions ignore it.
+      _network = NetworkWatch(
+        onAvailable: () {
+          networkAvailable().catchError((Object _) {
+            // No engine: nothing is connected to probe either.
+          });
+        },
+      )..start();
 
       // Resolve the proxy once at startup; createClient() uses the cached
       // result, so no request pays for a subprocess.
@@ -5764,6 +5778,7 @@ class AppState extends ChangeNotifier {
     _audioRelease?.cancel();
     _lifecycle?.dispose();
     _events?.cancel();
+    _network?.dispose();
     _meters.dispose();
     _remoteMutes.close();
     _suggestions.close();

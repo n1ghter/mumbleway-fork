@@ -756,6 +756,14 @@ pub struct AudioShared {
     /// per second; 0 when none of them said. Written by the session layer, read
     /// by the capture worker. See [`super::bandwidth`].
     bandwidth_cap_bps: AtomicU32,
+    /// What this engine would send if no server capped it: the bitrate of
+    /// [`AudioConfig::quality`]. Seeded by [`AudioEngine::start`].
+    ///
+    /// It used to be [`super::bandwidth::preferred_bps`], a constant for
+    /// `Balanced`, which the worker's first budget poll then wrote over the
+    /// encoder — so `High` and `Low` lasted exactly one block and every rider
+    /// sent 24 kbit/s whatever they had chosen.
+    preferred_bitrate_bps: AtomicU32,
     /// What the encoder is actually set to, published for the interface: a
     /// rider whose quality has been reduced by a server should be able to see
     /// that rather than wonder.
@@ -1332,7 +1340,11 @@ pub fn render_cue(cue: AudioCue) -> Vec<f32> {
 /// which is what gives the release cue its squelch tail — a pure tone alone
 /// sounds like a doorbell rather than a radio.
 fn render_segments(segments: &[(f32, u32)], amplitude: f32) -> Vec<f32> {
-    let mut out = Vec::new();
+    let total: usize = segments
+        .iter()
+        .map(|&(_, millis)| (SAMPLE_RATE as u64 * millis as u64 / 1000) as usize)
+        .sum();
+    let mut out = Vec::with_capacity(total);
     // Deterministic, so a cue sounds identical every time and the tests can
     // assert on it.
     let mut rng: u32 = 0x9E37_79B9;
@@ -1366,30 +1378,67 @@ fn render_segments(segments: &[(f32, u32)], amplitude: f32) -> Vec<f32> {
     out
 }
 
+/// How long `"mw-preview"` keeps the second capture chain alive after the last
+/// block before dropping the ~40 MB ONNX model and exiting.
+const PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Runs previewed audio through a capture chain of its own.
 ///
 /// Owns the chain outright, because `DfTract` holds `Rc`s and cannot be shared
 /// between threads at all. Ends when the sender is dropped — which is what
-/// [`AudioShared::preview_reset_chain`] does — or when a newer generation has
-/// taken over.
+/// [`AudioShared::preview_reset_chain`] does — when a newer generation has
+/// taken over, or after [`PREVIEW_IDLE_TIMEOUT`] of inactivity.
 fn preview_worker(
     shared: Arc<AudioShared>,
     rx: std::sync::mpsc::Receiver<Vec<f32>>,
     generation: u64,
 ) {
-    let mut chain = PreviewChain::new(shared.noise_profile());
+    preview_worker_with_timeout(shared, rx, generation, PREVIEW_IDLE_TIMEOUT);
+}
+
+fn preview_worker_with_timeout(
+    shared: Arc<AudioShared>,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    generation: u64,
+    idle_timeout: Duration,
+) {
+    let mut chain: Option<PreviewChain> = None;
     let mut out: Vec<f32> = Vec::with_capacity(FRAME_SIZE * 8);
 
-    while let Ok(input) = rx.recv() {
+    loop {
+        let input = match rx.recv_timeout(idle_timeout) {
+            Ok(input) => input,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Drop the heavy Enhancer and CaptureProcessor outside the lock.
+                chain = None;
+                let mut guard = shared.preview_tx.lock();
+                if shared.preview_generation.load(Ordering::Acquire) != generation
+                    || !shared.is_running()
+                {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(input) => input,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        *guard = None;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        };
         let handed = input.len();
         // Checked before the work and again before the queue: a listener who
         // seeks while a block is in flight must not hear where they were.
         if shared.preview_generation.load(Ordering::Acquire) != generation {
             break;
         }
-        chain.set_profile(shared.noise_profile());
+        let profile = shared.noise_profile();
+        let active = chain.get_or_insert_with(|| PreviewChain::new(profile));
+        active.set_profile(profile);
         out.clear();
-        chain.process(&input, &mut out);
+        active.process(&input, &mut out);
 
         if shared.preview_generation.load(Ordering::Acquire) == generation {
             let mut q = shared.preview_queue.lock();
@@ -1480,6 +1529,7 @@ impl AudioShared {
             inbound_loss_pct: AtomicU32::new(0),
             loss_mark: Mutex::new((0, 0)),
             bandwidth_cap_bps: AtomicU32::new(0),
+            preferred_bitrate_bps: AtomicU32::new(super::bandwidth::preferred_bps()),
             encoder_bitrate_bps: AtomicU32::new(super::bandwidth::preferred_bps()),
             underrun_samples: AtomicU64::new(0),
             capture_dropped_samples: AtomicU64::new(0),
@@ -1657,7 +1707,23 @@ impl AudioShared {
 
     /// What the encoder should be set to right now, and why.
     pub fn bitrate_budget(&self) -> super::bandwidth::Budget {
-        super::bandwidth::fit(self.bandwidth_cap_bps(), super::bandwidth::preferred_bps())
+        super::bandwidth::fit(self.bandwidth_cap_bps(), self.preferred_bitrate_bps())
+    }
+
+    /// Sets what to send when no server caps it, from the rider's quality.
+    pub fn set_quality(&self, quality: Quality) {
+        let bps = quality.bitrate() as u32;
+        self.preferred_bitrate_bps.store(bps, Ordering::Relaxed);
+        // Until the worker applies a cap, this is also what the encoder runs
+        // at, and the interface should not report the default meanwhile.
+        if self.bandwidth_cap_bps().is_none() {
+            self.note_encoder_bitrate(bps);
+        }
+    }
+
+    /// What would be sent if no server capped it.
+    pub fn preferred_bitrate_bps(&self) -> u32 {
+        self.preferred_bitrate_bps.load(Ordering::Relaxed)
     }
 
     /// What the encoder is set to, as the worker last applied it.
@@ -2502,6 +2568,9 @@ impl AudioShared {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        // Tear down any active preview worker immediately rather than waiting
+        // for its idle timeout, breaking the `Arc<AudioShared>` reference cycle.
+        self.preview_reset_chain();
         // Both threads are asleep on a condvar by design, so setting the flag
         // alone leaves them there until their timeout expires. Waking them is
         // what makes shutdown prompt rather than eventual.
@@ -3102,6 +3171,7 @@ impl AudioEngine {
         // rather than being read out of the config by the capture loop.
         shared.set_transmit_mode(config.transmit_mode);
         shared.set_noise_profile(config.noise_profile);
+        shared.set_quality(config.quality);
         // Seed the request with the starting choice so `devices()` reports it.
         *shared.device_request.lock() = (config.input_device.clone(), config.output_device.clone());
 
@@ -4640,6 +4710,37 @@ mod tests {
                 enc.encode(&pcm).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_chosen_quality_survives_the_budget_poll() {
+        // The worker sets the encoder to whatever `bitrate_budget` says on
+        // every block. When that ignored the configured quality, High and Low
+        // were overwritten with Balanced on the first block.
+        for q in [Quality::Low, Quality::Balanced, Quality::High] {
+            let shared = AudioShared::new();
+            shared.set_quality(q);
+            let b = shared.bitrate_budget();
+            assert_eq!(b.bitrate_bps, q.bitrate() as u32, "{q:?} with no cap");
+            assert!(!b.capped);
+            assert_eq!(shared.encoder_bitrate_bps(), q.bitrate() as u32);
+        }
+    }
+
+    #[test]
+    fn a_server_cap_still_wins_over_the_chosen_quality() {
+        let shared = AudioShared::new();
+        shared.set_quality(Quality::High);
+        // 32 kbit/s leaves (32 000 − 12 800) × 0.9 ≈ 17 kbit/s for audio.
+        shared.set_bandwidth_cap(32_000);
+        let b = shared.bitrate_budget();
+        assert!(b.capped);
+        assert!(b.bitrate_bps < Quality::High.bitrate() as u32);
+        // And a cap looser than the choice does not raise it.
+        shared.set_bandwidth_cap(128_000);
+        let b = shared.bitrate_budget();
+        assert!(!b.capped);
+        assert_eq!(b.bitrate_bps, Quality::High.bitrate() as u32);
     }
 
     #[test]
@@ -6755,5 +6856,47 @@ mod tests {
         }
         mix_speakers(&shared, &mut scratch, &mut mixed);
         assert_eq!(mixed.len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn preview_worker_drops_chain_on_idle_timeout_and_reinitializes() {
+        let shared = Arc::new(AudioShared::new());
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let generation = shared.preview_generation.load(Ordering::Acquire);
+        *shared.preview_tx.lock() = Some(tx);
+
+        let timeout = Duration::from_millis(30);
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            preview_worker_with_timeout(worker_shared, rx, generation, timeout);
+        });
+
+        let samples = vec![0.0f32; FRAME_SIZE * 2];
+        assert_eq!(shared.preview_push_processed(&samples), samples.len());
+        handle.join().unwrap();
+
+        assert!(
+            shared.preview_tx.lock().is_none(),
+            "idle timeout should clear preview_tx and drop the preview chain"
+        );
+        assert_eq!(shared.preview_queued(), samples.len());
+
+        // Subsequent pushes lazily respawn the worker and chain.
+        shared.preview_clear();
+        assert_eq!(shared.preview_push_processed(&samples), samples.len());
+        assert!(shared.preview_tx.lock().is_some());
+        shared.stop();
+        assert!(shared.preview_tx.lock().is_none());
+    }
+
+    #[test]
+    fn render_segments_matches_exact_sample_count() {
+        let segments = [(440.0, 120), (0.0, 250), (-1.0, 40)];
+        let expected: usize = segments
+            .iter()
+            .map(|&(_, ms)| (SAMPLE_RATE as u64 * ms as u64 / 1000) as usize)
+            .sum();
+        let pcm = render_segments(&segments, 0.25);
+        assert_eq!(pcm.len(), expected);
     }
 }

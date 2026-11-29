@@ -1,0 +1,60 @@
+name: assemble-team-build
+
+# Fork-only. Rebuilds team-build from scratch = upstream main + every line of
+# team-build.branches, skipping branches whose upstream PR is merged (from the
+# upstream-state branch). Default is a dry run that only reports; `push: true`
+# overwrites team-build and starts team-build.yml there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: 'Overwrite team-build with the result and start a build'
+        type: boolean
+        default: false
+
+concurrency:
+  group: assemble-team-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          path: ops
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          path: fork
+      - name: Assemble
+        working-directory: fork
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch -q https://github.com/zavitax/mumbleway.git main:refs/remotes/upstream/main
+          : > ../merged.txt
+          if git show origin/upstream-state:state.json > ../state.json 2>/dev/null; then
+            python3 -c "import json;[print(p['branch']) for p in json.load(open('../state.json'))['prs'].values() if p['state']=='merged']" > ../merged.txt
+          fi
+          bash ../ops/tools/assemble_team_build.sh ../ops/team-build.branches upstream/main ../merged.txt | tee ../result.txt
+          rc=${PIPESTATUS[0]}
+          { echo '```'; cat ../result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Overwrite team-build and build it
+        if: inputs.push
+        working-directory: fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push --force-with-lease=team-build:origin/team-build origin team-build-new:refs/heads/team-build
+          gh workflow run team-build.yml --ref team-build -R "$GITHUB_REPOSITORY"

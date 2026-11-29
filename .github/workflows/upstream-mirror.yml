@@ -1,0 +1,67 @@
+name: upstream-mirror
+
+# Fork-only. Lives on the fork's default branch (fork-ops), never in an
+# upstream PR. Hourly:
+#  1. fast-forwards the fork's `main` to zavitax/mumbleway `main` (never forces;
+#     if they diverged it stops and says so),
+#  2. snapshots our PRs/issues upstream into the `upstream-state` branch
+#     (STATE.md digest + state.json), committing only when something changed.
+# Cloud sessions cannot call the upstream API; they `git fetch origin
+# upstream-state` instead.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Fast-forward main to upstream
+        run: |
+          git fetch -q https://github.com/zavitax/mumbleway.git main
+          git fetch -q origin main
+          if git merge-base --is-ancestor origin/main FETCH_HEAD; then
+            if [ "$(git rev-parse origin/main)" != "$(git rev-parse FETCH_HEAD)" ]; then
+              git push origin FETCH_HEAD:refs/heads/main
+              echo "main -> $(git rev-parse --short FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::warning::fork main has commits upstream does not; not touching it"
+          fi
+
+      - name: Snapshot upstream PRs and issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          if git fetch -q origin upstream-state; then
+            git show FETCH_HEAD:state.json > prev.json 2>/dev/null || echo '{}' > prev.json
+            HAVE=1
+          else
+            echo '{}' > prev.json; HAVE=0
+          fi
+          python3 tools/upstream_mirror.py prev.json out
+          cat out/STATE.md >> "$GITHUB_STEP_SUMMARY"
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          if [ "$HAVE" = 1 ]; then git worktree add -q st FETCH_HEAD; else git worktree add -q --orphan -b upstream-state st; fi
+          cp out/state.json out/STATE.md st/
+          cd st
+          git add -A
+          if git diff --cached --quiet; then echo "no change"; exit 0; fi
+          git commit -q -m "upstream state $(date -u +%FT%TZ)"
+          git push origin HEAD:refs/heads/upstream-state

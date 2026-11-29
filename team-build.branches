@@ -1,0 +1,33 @@
+# team-build = upstream main + these, in order. A line is a fork branch name, or "pick <sha>" for an
+# integration-only commit. Branches whose upstream PR is merged are skipped automatically.
+claude/project-thread-s7z5ty-reader
+claude/project-thread-baelwz-bitrate
+claude/project-thread-j0anpv
+claude/project-thread-s7z5ty
+claude/project-thread-s7z5ty-udp
+claude/project-thread-s7z5ty-network
+claude/project-thread-dechr1
+fix/bt-headset-reclaim
+claude/project-thread-5vllz9
+claude/project-thread-jly6v3-remote-unmute
+claude/project-thread-js27gt
+claude/project-thread-kv4q76-short-build-dir
+claude/project-thread-kv4q76-nick-hint
+claude/project-thread-8u68tw-overlay-nag
+fix/jitter-catchup-and-finished
+fix/crypto-varint-net-hardening
+fix/session-abort-sync-and-talking-timeout
+fix/audio-paydown-rt-cpal
+fix/paydown-speech-gated-refill
+fix/app-ffi-and-platform-polish
+fix/android-scoped-mediasession
+fix/ios-resume-session-rebuilt
+feat/desktop-global-hotkey
+fix/secure-password-storage
+docs/fix-drift-licences-and-release-gate
+pick fd6c4b2
+pick dd5cb54
+pick e7d6dde
+pick 4b1f249
+pick ea463d8
+pick fad2486

@@ -679,6 +679,12 @@ abstract class L {
   /// **'Only if the server requires one'**
   String get passwordHelp;
 
+  /// No description provided for @usernameGenerated.
+  ///
+  /// In en, this message translates to:
+  /// **'Made-up name: this device did not offer a usable one. Change it to your own so others know who you are.'**
+  String get usernameGenerated;
+
   /// No description provided for @addingServer.
   ///
   /// In en, this message translates to:
@@ -1164,6 +1170,18 @@ abstract class L {
   /// In en, this message translates to:
   /// **'Show floating call window'**
   String get floatingWindow;
+
+  /// No description provided for @floatingPermissionMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'Display over other apps is not allowed, so the window cannot appear.'**
+  String get floatingPermissionMissing;
+
+  /// No description provided for @floatingPermissionGrant.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow'**
+  String get floatingPermissionGrant;
 
   /// No description provided for @identityFingerprint.
   ///

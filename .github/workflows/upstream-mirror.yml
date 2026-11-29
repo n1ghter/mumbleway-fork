@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: upstream-state
+  group: upstream-mirror
   cancel-in-progress: false
 
 permissions:
@@ -70,4 +70,8 @@ jobs:
           git add -A
           if git diff --cached --quiet; then echo "no change"; exit 0; fi
           git commit -q -m "upstream state $(date -u +%FT%TZ)"
-          git push origin HEAD:refs/heads/upstream-state
+          for i in 1 2 3 4 5; do
+            git push -q origin HEAD:refs/heads/upstream-state && exit 0
+            sleep $((i * 3)); git fetch -q origin upstream-state && git rebase -q FETCH_HEAD
+          done
+          exit 1

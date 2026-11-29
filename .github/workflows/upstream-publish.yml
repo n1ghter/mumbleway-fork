@@ -26,10 +26,13 @@ on:
       body:
         description: body (Markdown)
         default: ''
+      request_id:
+        description: caller's id for this request; logged so the caller can check it went out
+        default: ''
 
-concurrency:
-  group: upstream-state
-  cancel-in-progress: false
+# No concurrency group: GitHub keeps only one pending run per group and
+# cancels the rest, which silently dropped queued comments (29.11). Each run
+# is independent; the log is one file per run, so parallel runs never collide.
 
 permissions:
   contents: write
@@ -68,14 +71,23 @@ jobs:
           NUMBER: ${{ inputs.number }}
           BRANCH: ${{ inputs.branch }}
           TITLE: ${{ inputs.title }}
+          REQUEST_ID: ${{ inputs.request_id }}
         run: |
           [ -f result.txt ] || echo "no result" > result.txt
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           if git fetch -q origin upstream-state; then git worktree add -q st FETCH_HEAD; else git worktree add -q --orphan -b upstream-state st; fi
+          mkdir -p st/publish-log
+          f="st/publish-log/$(date -u +%Y%m%dT%H%M%SZ)-$GITHUB_RUN_ID.md"
           {
-            echo "## $(date -u +%FT%TZ) $ACTION #$NUMBER $BRANCH (run $GITHUB_RUN_ID)"
-            echo; echo "Title: $TITLE"; echo; echo '```'; cat result.txt; echo '```'; echo
-          } >> st/publish-log.md
+            echo "## $(date -u +%FT%TZ) $ACTION #$NUMBER $BRANCH (run $GITHUB_RUN_ID, request ${REQUEST_ID:-none})"
+            echo; echo "Title: $TITLE"; echo; echo '```'; cat result.txt; echo '```'
+          } > "$f"
           cat result.txt >> "$GITHUB_STEP_SUMMARY"
-          cd st && git add -A && git commit -q -m "publish log: $ACTION" && git push -q origin HEAD:refs/heads/upstream-state
+          cd st && git add -A && git commit -q -m "publish log: $ACTION ${REQUEST_ID:-}"
+          # Other runs push to this branch too: rebase and retry (one file per run, no conflicts).
+          for i in 1 2 3 4 5; do
+            git push -q origin HEAD:refs/heads/upstream-state && exit 0
+            sleep $((i * 3)); git fetch -q origin upstream-state && git rebase -q FETCH_HEAD
+          done
+          echo "::error::could not push the log"; exit 1

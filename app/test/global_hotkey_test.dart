@@ -619,6 +619,34 @@ void main() {
       expect(deafens, 1);
     });
 
+    test('a held global PTT chord is released when Learn is armed', () async {
+      final transmits = <bool>[];
+      buttons.onTransmit = transmits.add;
+      final space = LogicalKeyboardKey.space.keyId;
+      buttons.setBindings([
+        ButtonBinding(
+          keyId: space,
+          action: ButtonAction.pushToTalk,
+          modifiers: ButtonBinding.modCtrl,
+          global: true,
+        ),
+      ]);
+
+      await sendGlobalHotkey(space, true, modifiers: ButtonBinding.modCtrl);
+      expect(transmits, [true]);
+
+      // Learn starts while the chord is still held; the runner then sends
+      // the synthetic key-up for the unregistered hotkey.
+      buttons.learnNext((_, _) {});
+      await sendGlobalHotkey(space, false, modifiers: ButtonBinding.modCtrl);
+      expect(transmits, [true, false], reason: 'PTT stayed keyed');
+
+      // A press while learning is the learner's, not a transmit.
+      await sendGlobalHotkey(space, true, modifiers: ButtonBinding.modCtrl);
+      expect(transmits, [true, false]);
+      buttons.cancelLearning();
+    });
+
     test('dispatches pushToTalk press/release and toggleTransmit', () async {
       final transmits = <bool>[];
       buttons.onTransmit = transmits.add;

@@ -628,7 +628,10 @@ class ButtonController {
 
   /// Handles a desktop global hotkey forwarded from the platform runner.
   void handleGlobalHotkey(int keyId, bool pressed, {int modifiers = 0}) {
-    if (_learner != null) return;
+    // While learning, presses are the learner's — but a release still has to
+    // end whatever it held: a push-to-talk chord held when Learn was armed
+    // gets its key-up here, after the hotkeys were unregistered.
+    if (_learner != null && pressed) return;
     final maskedMods = modifiers & ButtonBinding._modMask;
 
     final now = _now();

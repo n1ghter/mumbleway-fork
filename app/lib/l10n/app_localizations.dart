@@ -3061,6 +3061,12 @@ abstract class L {
   /// **'Disconnect from this server before changing or removing it.'**
   String get serverBusyChange;
 
+  /// No description provided for @secretNotSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'The password could not be saved to this device\'s secure storage, so it will be forgotten when the app closes. Open the entry and save it again.'**
+  String get secretNotSaved;
+
   /// No description provided for @disconnectFirst.
   ///
   /// In en, this message translates to:

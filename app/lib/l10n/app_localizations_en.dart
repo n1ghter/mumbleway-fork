@@ -1663,6 +1663,10 @@ class LEn extends L {
       'Disconnect from this server before changing or removing it.';
 
   @override
+  String get secretNotSaved =>
+      'The password could not be saved to this device\'s secure storage, so it will be forgotten when the app closes. Open the entry and save it again.';
+
+  @override
   String get disconnectFirst => 'Disconnect first';
 
   @override

@@ -328,6 +328,10 @@ class LEn extends L {
   String get passwordHelp => 'Only if the server requires one';
 
   @override
+  String get usernameGenerated =>
+      'Made-up name: this device did not offer a usable one. Change it to your own so others know who you are.';
+
+  @override
   String get addingServer => 'Adding…';
 
   @override
@@ -581,6 +585,13 @@ class LEn extends L {
 
   @override
   String get floatingWindow => 'Show floating call window';
+
+  @override
+  String get floatingPermissionMissing =>
+      'Display over other apps is not allowed, so the window cannot appear.';
+
+  @override
+  String get floatingPermissionGrant => 'Allow';
 
   @override
   String get identityFingerprint => 'Your certificate fingerprint';

@@ -5093,6 +5093,10 @@ class AppState extends ChangeNotifier {
   @visibleForTesting
   void Function(bool muted)? onMicrophoneMutedForTest;
 
+  /// Records every `noteLocalMute` call, before the FFI call.
+  @visibleForTesting
+  void Function(bool muted)? onNoteLocalMuteForTest;
+
   @visibleForTesting
   void setCapturingForTest({required bool capturing}) {
     _capturing = capturing;
@@ -5115,10 +5119,14 @@ class AppState extends ChangeNotifier {
   void _applyMute(bool muted, {bool remote = false}) {
     _muted = muted;
     if (!remote && !muted && effectivelyMuted) {
-      // Unmuting by hand must still invoke `note_local(false)` in the core
+      // Unmuting by hand must still reach `note_local(false)` in the core
       // when pocket mode has capture paused (`effectivelyMuted` stays true),
-      // before `_publishMute` pushes the effective capture mute.
-      _pushEngineMute(false);
+      // so a remote mute's undo grant ends — without clearing the engine
+      // mute for a moment just to deliver it.
+      onNoteLocalMuteForTest?.call(false);
+      try {
+        noteLocalMute(muted: false);
+      } catch (_) {}
     }
     _publishMute();
   }

@@ -940,6 +940,17 @@ fn apply_local_mute(guard: &Mutex<RemoteMuteGuard>, set_muted: impl FnOnce(bool)
     guard.note_local(muted);
 }
 
+/// The rider's own mute intent, when the microphone itself must not move.
+///
+/// Pocket mode can hold capture paused while the rider unmutes by hand: the
+/// intent still has to end a remote mute's undo grant, but the microphone stays
+/// closed until capture resumes. Clearing the engine mute just to deliver
+/// `note_local(false)` opened it for a moment, which nothing should rely on
+/// being harmless.
+fn note_local_mute_in(guard: &Mutex<RemoteMuteGuard>, muted: bool) {
+    guard.lock().note_local(muted);
+}
+
 static APP: OnceLock<App> = OnceLock::new();
 static EVENT_SINK: OnceLock<Mutex<Option<StreamSink<AppEvent>>>> = OnceLock::new();
 
@@ -2057,6 +2068,17 @@ pub fn remove_server(server_id: String) -> anyhow::Result<()> {
 pub fn set_microphone_muted(muted: bool) -> anyhow::Result<()> {
     let app = app()?;
     apply_local_mute(&app.remote_mute_guard, |m| app.shared.set_muted(m), muted);
+    Ok(())
+}
+
+/// Records the rider's own mute or unmute without touching the microphone.
+///
+/// For when the app's effective mute differs from the rider's intent — pocket
+/// mode with capture paused — so a hand unmute still revokes a remote mute's
+/// undo grant while the microphone stays closed. See [`note_local_mute_in`].
+#[frb(sync)]
+pub fn note_local_mute(muted: bool) -> anyhow::Result<()> {
+    note_local_mute_in(&app()?.remote_mute_guard, muted);
     Ok(())
 }
 
@@ -3243,7 +3265,6 @@ pub fn diagnostic_recording_state() -> UiRecordingState {
     }
 }
 
-
 /// Switches tap detection on or off, and sets how many taps the gesture takes.
 ///
 /// Separate from the recording, deliberately: the motion track is written
@@ -4046,7 +4067,52 @@ mod tests {
         local.join().unwrap();
 
         assert_eq!(undo, RemoteMuteDecision::Apply);
-        assert!(mic.load(Ordering::SeqCst), "the remote undo landed after the rider's own mute");
+        assert!(
+            mic.load(Ordering::SeqCst),
+            "the remote undo landed after the rider's own mute"
+        );
+    }
+
+    #[test]
+    fn noting_a_local_unmute_revokes_the_undo_and_leaves_the_mic_alone() {
+        use std::time::{Duration, Instant};
+
+        let guard = Mutex::new(RemoteMuteGuard::default());
+        let mic = AtomicBool::new(false);
+        let alice = remote_mute_sender_key("srv", "cert:aaa");
+        let t0 = Instant::now();
+        let mute_by_alice = decide_remote_mute(
+            &guard,
+            || mic.load(Ordering::SeqCst),
+            |m| mic.store(m, Ordering::SeqCst),
+            true,
+            false,
+            &alice,
+            t0,
+        );
+        assert_eq!(mute_by_alice, RemoteMuteDecision::Apply);
+        assert!(mic.load(Ordering::SeqCst));
+
+        // Pocket mode: the rider unmutes by hand while capture stays paused.
+        note_local_mute_in(&guard, false);
+        assert!(
+            mic.load(Ordering::SeqCst),
+            "the microphone must stay closed"
+        );
+
+        // Pocket mode then mutes again (effective mute), and Alice's undo is
+        // no longer hers to send.
+        let undo = decide_remote_mute(
+            &guard,
+            || mic.load(Ordering::SeqCst),
+            |m| mic.store(m, Ordering::SeqCst),
+            false,
+            false,
+            &alice,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(undo, RemoteMuteDecision::UnmuteNotAllowed);
+        assert!(mic.load(Ordering::SeqCst));
     }
 
     fn slot_map() -> Arc<Mutex<HashMap<String, u16>>> {

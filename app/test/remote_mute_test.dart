@@ -97,7 +97,9 @@ void main() {
       final state = AppState();
       addTearDown(state.dispose);
       final calls = <bool>[];
+      final notes = <bool>[];
       state.onMicrophoneMutedForTest = calls.add;
+      state.onNoteLocalMuteForTest = notes.add;
 
       // Remotely muted while capturing, then pocket mode pauses capture.
       state.onEvent(
@@ -108,20 +110,23 @@ void main() {
       expect(state.effectivelyMuted, isTrue);
       calls.clear();
 
-      // Unmuting by hand while capture is paused must send `false` first so
-      // the core's RemoteMuteGuard revokes the muter's 10-minute undo token,
-      // before `_publishMute` restores the effective capture mute (`true`).
+      // Unmuting by hand while capture is paused tells the core's
+      // RemoteMuteGuard (revoking the muter's undo grant) without ever
+      // clearing the engine mute: the microphone only ever sees `true`.
       state.toggleMute();
       expect(state.muted, isFalse);
       expect(state.effectivelyMuted, isTrue);
-      expect(calls, [false, true]);
+      expect(notes, [false]);
+      expect(calls, [true]);
     });
 
     test('undeafening while capture is paused also notifies the engine', () {
       final state = AppState();
       addTearDown(state.dispose);
       final calls = <bool>[];
+      final notes = <bool>[];
       state.onMicrophoneMutedForTest = calls.add;
+      state.onNoteLocalMuteForTest = notes.add;
 
       state.setCapturingForTest(capturing: false);
       state.toggleDeafen();
@@ -133,14 +138,17 @@ void main() {
       expect(state.deafened, isFalse);
       expect(state.muted, isFalse);
       expect(state.effectivelyMuted, isTrue);
-      expect(calls, [false, true]);
+      expect(notes, [false]);
+      expect(calls, [true]);
     });
 
     test('remote unmute while capture is paused does not send local false', () {
       final state = AppState();
       addTearDown(state.dispose);
       final calls = <bool>[];
+      final notes = <bool>[];
       state.onMicrophoneMutedForTest = calls.add;
+      state.onNoteLocalMuteForTest = notes.add;
 
       state.onEvent(
         const AppEvent.remoteMuted(serverId: 's', muted: true, by: 'Anna'),
@@ -154,6 +162,7 @@ void main() {
       expect(state.muted, isFalse);
       expect(state.effectivelyMuted, isTrue);
       expect(calls, [true]);
+      expect(notes, isEmpty);
     });
   });
 

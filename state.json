@@ -218,32 +218,7 @@
    ],
    "head": "3e6eeed",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:10Z",
-     "author": "zavitax",
-     "body": "Recovering UDP without dropping the control connection and answering the server's nonce request are both worth fixing. Please cover late cipher setup before merging, and retest UDP loss/rebind on an actual Mumble server. #43 overlaps this PR in `net/voice.rs`; reconcile and rerun both suites after the first one lands.",
-     "id": 6093983888,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:10Z",
-     "author": "zavitax",
-     "body": "If the peer address is known but `CryptSetup` wasn't received by `ServerSync`, the initial bind skips UDP and never arms `udp_retry`. A complete `CryptSetup` arriving in this loop stores a cipher, but the health tick still won't open a socket. Please arm an initial probe when a usable cipher becomes available and there is no voice socket, and cover `ServerSync` followed by `CryptSetup`.",
-     "id": 4724135154,
-     "kind": "inline",
-     "where": "core/src/session/mod.rs:809"
-    },
-    {
-     "at": "2026-11-28T19:43:39Z",
-     "author": "zavitax",
-     "body": "Thanks, the late `CryptSetup` with a known UDP peer now schedules a bind. One follow-up: `apply_pending_cipher` also arms when `voice_peer` is `None` (for example, an explicitly tunneled proxy). The retry's `(voice_peer, state.crypt.take())` eagerly takes and drops the cipher in that case, so a later server nonce request goes unanswered. Please schedule only with a peer and only take the cipher once a peer is available. Add a TCP-only test that keeps the cipher through a health tick. This also needs a rebase preserving #13 and #15.",
-     "id": 4728541998,
-     "kind": "inline",
-     "where": "core/src/session/mod.rs:809"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Answer the server's crypt resync and get UDP back after a socket error (#4, #3)",
    "updated": "2026-11-29T01:24:33Z"
@@ -327,16 +302,7 @@
    ],
    "head": "fb3eeb3",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:15Z",
-     "author": "zavitax",
-     "body": "The headset falling back to the phone speaker is a real rider-reported problem. The earlier M54 result is useful, but it predates the latest routing changes. Before merging, please confirm the current head recovers both input and output after recharge and server reconnect, including the delayed-SCO path, and that a pending reclaim doesn't switch the route after capture stops. Exercise the pre-31 path as well if hardware is available.",
-     "id": 6093984235,
-     "kind": "review",
-     "where": "COMMENTED"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Put the call back on a Bluetooth headset that comes back",
    "updated": "2026-11-28T10:41:08Z"
@@ -354,48 +320,7 @@
    ],
    "head": "a78079c",
    "mergeable": "clean",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:16Z",
-     "author": "zavitax",
-     "body": "Saving and copying an invite solve a real desktop limitation. Please make Save as work in the signed/sandboxed macOS build and ensure a pending share can't send a different invite.",
-     "id": 6093984341,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:16Z",
-     "author": "zavitax",
-     "body": "Both macOS runner configurations are sandboxed and neither declares `com.apple.security.files.user-selected.read-write`, which `file_selector` requires for saving to user-selected locations. Please add the entitlement and verify saving outside the container with the signed release (not just the PNG renderer).",
-     "id": 4724135566,
-     "kind": "inline",
-     "where": "app/lib/screens/server_qr_screen.dart:464"
-    },
-    {
-     "at": "2026-11-27T22:34:16Z",
-     "author": "zavitax",
-     "body": "The delayed Windows share target reads the path after this method returns. The next share can overwrite or delete that same path while the first target is still reading it. Two channels on the same server already collide because the filename only reflects the server name. Use a unique per-share path (with the friendly basename inside it) and age out old temp files later.",
-     "id": 4724135569,
-     "kind": "inline",
-     "where": "app/lib/screens/server_qr_screen.dart:144"
-    },
-    {
-     "at": "2026-11-28T19:43:39Z",
-     "author": "zavitax",
-     "body": "Verified the entitlement is now present in both configurations. That resolves the code finding. I'd put this in the next batch after saving outside the sandbox with the signed macOS build (including a no-extension filename) and green CI.",
-     "id": 4728542006,
-     "kind": "inline",
-     "where": "app/lib/screens/server_qr_screen.dart:464"
-    },
-    {
-     "at": "2026-11-28T19:43:41Z",
-     "author": "zavitax",
-     "body": "The per-share directory and expiry address the overwritten-file race; the focused QR tests passed locally. Please keep the final Windows smoke test to two quick shares of different channels on the same server, checking the target gets the corresponding image for each.",
-     "id": 4728542160,
-     "kind": "inline",
-     "where": "app/lib/screens/server_qr_screen.dart:144"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Let a desktop save the server QR code and copy the invite link",
    "updated": "2026-11-28T19:43:39Z"
@@ -410,32 +335,7 @@
    ],
    "head": "239fcfb",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:17Z",
-     "author": "zavitax",
-     "body": "Defaulting broad remote unmute to off is worthwhile. The narrow undo still reopens the microphone, so please make the decision and state change atomic relative to a local mute and test that local intent always wins.",
-     "id": 6093984465,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:18Z",
-     "author": "zavitax",
-     "body": "The guard is unlocked after `decide`, before the actual `cue_shared.set_muted(mute)`. The local FFI mute path also updates the guard and microphone separately. Please serialize both paths so an already-authorized remote undo can't be applied after the rider's own mute, and cover the interleaving. Also avoid temporarily clearing the engine mute just to revoke an undo while pocket mode still requires capture to stay muted; a separate revocation call would not change transmit state.",
-     "id": 4724135670,
-     "kind": "inline",
-     "where": "app/rust/src/api/mumbleway.rs:1421"
-    },
-    {
-     "at": "2026-11-28T19:43:39Z",
-     "author": "zavitax",
-     "body": "Agreed: the shared lock now covers decision and application, and the race test checks the right outcome. Please keep this out of the merge queue until the separate FFI revocation path replaces the temporary engine unmute in pocket mode and the branch is rebased. Local undo revocation should never change whether audio can go out.",
-     "id": 4728542009,
-     "kind": "inline",
-     "where": "app/rust/src/api/mumbleway.rs:1421"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Tighten remote unmute: off by default, muter may undo for 10 min",
    "updated": "2026-11-29T01:45:55Z"
@@ -449,24 +349,7 @@
    ],
    "head": "0f1a687",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:19Z",
-     "author": "zavitax",
-     "body": "Pinning Rust and actions solves a real reproducibility/supply-chain problem. Please land #31 first or resolve the `builder.dart` overlap together, then show a clean Windows build with the pinned toolchain. There are also conflicts with #49 in `publish.yml`; preserve the action SHAs and artifact/release semantics when rebasing. The fork result is useful, but the store paths need a non-publishing validation of action resolution and workflow logic.",
-     "id": 6093984588,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-28T19:43:42Z",
-     "author": "zavitax",
-     "body": "#31 is merged and its long-path Windows package and bundled Rust DLL were verified. Please rebase this onto current `main`, preserving the manifest working directory and the short target path. I'd stage the pinning build on all platforms and validate the publisher workflow without submitting to a store; coordinate any `publish.yml` changes with #49.",
-     "id": 7244761026,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Pin Rust and every action, and let Dependabot move them",
    "updated": "2026-11-29T01:21:52Z"
@@ -537,48 +420,7 @@
    ],
    "head": "b470128",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "A bitrate control solves a real limitation. Land #17 first. I wouldn't switch all riders to Auto on the current evidence: please address the multi-link cases below and measure Auto on an actual ride or controlled lossy link, including TCP fallback, before making it the default.",
-     "id": 6093984105,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "Taking the maximum before classifying loss breaks 'worst actionable link wins': an outage report at or above 50% can hide a different server with 15% loss that should trigger a step down. Please classify per link before combining (or retain separate outage and congestion signals), and test overlapping outage/moderate-congestion reports.",
-     "id": 4724135328,
-     "kind": "inline",
-     "where": "core/src/audio/adaptive.rs:176"
-    },
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "One clean sample starts this clock; after a long silent/no-telemetry interval, the next clean sample can raise the rate immediately. That isn't 30 seconds of fresh clean observations. Expire the clean run on a gap longer than the evidence window and test two clean samples separated by a long pause.",
-     "id": 4724135334,
-     "kind": "inline",
-     "where": "core/src/audio/adaptive.rs:458"
-    },
-    {
-     "at": "2026-11-28T19:43:42Z",
-     "author": "zavitax",
-     "body": "Confirmed that an outage no longer masks actionable congestion on another server. Keeping Balanced as the default also resolves the rollout concern. I found a separate race: `report_link` and `set_bitrate_mode` each release the mode lock before publishing `preferred_bitrate_bps`. An Auto update can therefore overwrite a just-selected Fixed rate and stay in force until another setting change. Please serialize publishing with the mode update and test the interleaving.",
-     "id": 4728542195,
-     "kind": "inline",
-     "where": "core/src/audio/adaptive.rs:176"
-    },
-    {
-     "at": "2026-11-28T19:45:52Z",
-     "author": "zavitax",
-     "body": "The freshness reset and test cover the long-pause case I reported. For Auto, I'd still verify a controlled lossy link and TCP fallback before merging; it should remain opt-in.",
-     "id": 4728549015,
-     "kind": "inline",
-     "where": "core/src/audio/adaptive.rs:458"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Add an Auto voice bitrate and a fixed-rate slider to Settings",
    "updated": "2026-11-29T01:24:34Z"
@@ -624,32 +466,7 @@
    ],
    "head": "0d58e4b",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:16Z",
-     "author": "zavitax",
-     "body": "The overlapping-speech dropout and stale-terminator problems are real. Keep the PCM buffering fix, but please cover reset-to-zero senders with back-to-back bursts before merging. #44 also overlaps the test area in `engine.rs`.",
-     "id": 6093984377,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:16Z",
-     "author": "zavitax",
-     "body": "A sender can start its next burst at sequence 0 while the prior terminator is still queued (for example, a quick PTT re-key inside the receive buffer). With the prior terminator present and a small backward sequence gap, this branch drops the new opening packets as late; the reset-to-zero special case only runs after the terminator drains. Please test that overlap and preserve the new burst without discarding the previous tail.",
-     "id": 4724135604,
-     "kind": "inline",
-     "where": "core/src/audio/jitter.rs:412"
-    },
-    {
-     "at": "2026-11-28T19:44:10Z",
-     "author": "zavitax",
-     "body": "The new queue handles a zero re-key after the old burst has started. Please also test both bursts arriving before the first `pop`: `next_seq` is still `None`, so `behind` is false and inserting the new sequence 0 overwrites the old pending sequence 0. This is plausible while filling the receive buffer. Verify both bursts survive that case, then rebase on #44 and rerun the overlapping-speech tests.",
-     "id": 4728543652,
-     "kind": "inline",
-     "where": "core/src/audio/jitter.rs:412"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(audio): keep overlapping speech intact during jitter catch-up and reset finished state across utterances",
    "updated": "2026-11-29T01:24:36Z"
@@ -735,48 +552,7 @@
    ],
    "head": "5072abd",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:10Z",
-     "author": "zavitax",
-     "body": "Desktop background PTT is useful, but failed registration must be visible and a held hotkey must reliably release. Please test on both real desktop platforms; the Dart method-channel tests can't validate native hotkey lifetimes.",
-     "id": 6093983885,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:10Z",
-     "author": "zavitax",
-     "body": "Reapplying the set unregisters every Carbon hotkey and clears the held IDs, but only sends key-up for held specs absent from the next set. If an unchanged PTT chord is held while another binding is edited/reloaded, there may be no release for the old registration (and re-registration may fail). Keep unchanged registrations or explicitly release all held keys before replacing them, and test this while the app is unfocused.",
-     "id": 4724135151,
-     "kind": "inline",
-     "where": "app/macos/Runner/MainFlutterWindow.swift:276"
-    },
-    {
-     "at": "2026-11-27T22:34:10Z",
-     "author": "zavitax",
-     "body": "A reserved or already-registered shortcut is silently dropped, while Flutter still displays Global as enabled. Please return registration status per binding and report the conflict/unsupported key in Settings. The same applies to a rejected Carbon registration.",
-     "id": 4724135155,
-     "kind": "inline",
-     "where": "app/windows/runner/flutter_window.cpp:478"
-    },
-    {
-     "at": "2026-11-28T19:44:09Z",
-     "author": "zavitax",
-     "body": "The native synthetic key-up on re-registration is the right direction. One remaining path: Learn sets `_learner` before unregistering the global hotkeys, and `handleGlobalHotkey` returns while learning even for releases. A held global PTT chord can still miss the synthetic key-up here. Let a release clear active PTT while learning, or release the active chords before arming Learn; please test held chord -> Learn -> no transmit.",
-     "id": 4728543619,
-     "kind": "inline",
-     "where": "app/macos/Runner/MainFlutterWindow.swift:276"
-    },
-    {
-     "at": "2026-11-28T19:44:12Z",
-     "author": "zavitax",
-     "body": "Confirmed the runners now return rejected registrations and Settings can display them. That addresses the silent-failure finding. Please verify reserved shortcuts and held PTT on both desktops after rebasing the Settings conflict.",
-     "id": 4728543754,
-     "kind": "inline",
-     "where": "app/windows/runner/flutter_window.cpp:478"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "feat(app): add opt-in global hotkeys for Windows and macOS",
    "updated": "2026-11-29T01:24:38Z"
@@ -790,16 +566,7 @@
    ],
    "head": "3d39c64",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:12Z",
-     "author": "zavitax",
-     "body": "Confirmed the YAMNet/TFLite plugin is packaged but has no runtime loader in the current app. Removing it can shrink the app and remove a native packaging burden, but the draft is right to wait for the music-gate decision. If removal is chosen, reconcile the handover/licence docs (also touched by #49) and verify clean signed Apple and Windows packaging plus an app launch before merging.",
-     "id": 6093984015,
-     "kind": "review",
-     "where": "COMMENTED"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds",
    "updated": "2026-11-28T10:41:12Z"
@@ -817,48 +584,7 @@
    ],
    "head": "41b633f",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "Moving passwords out of plaintext preferences solves a real problem. The healthy-store migration is promising, but failure recovery currently loses or resurrects user edits. Please fix before merge and test on the real platform stores as well as the mocked channel.",
-     "id": 6093984131,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "If a password update fails to reach native storage, `_persist` writes the replacement to preferences and returns normally. On restart an older secure value wins here, so the successful-looking edit is lost. Failed clears have the same problem because `_pendingSecretDeletes` is in memory only. Don't acknowledge an edit until it is durable, or persist an explicit recovery state; test update and clear with a write/delete failure followed by a successful read after restart.",
-     "id": 4724135355,
-     "kind": "inline",
-     "where": "app/lib/state/app_state.dart:1465"
-    },
-    {
-     "at": "2026-11-27T22:34:13Z",
-     "author": "zavitax",
-     "body": "Success for one proxy deletes the entire fallback map, even when it still contains a different proxy whose migration/write failed. A successful read also gives stale secure entries priority over newer fallback edits. Reconcile by key or stop on failure and show a recoverable error; cover A failing, B succeeding, then restarting. On supported platforms, a transient store failure should not put fresh credentials in backup-eligible plaintext preferences.",
-     "id": 4724135361,
-     "kind": "inline",
-     "where": "app/lib/services/server_proxy.dart:195"
-    },
-    {
-     "at": "2026-11-28T19:44:41Z",
-     "author": "zavitax",
-     "body": "Per-key reconciliation fixes the unrelated-write loss I reported. On supported platforms I'd prefer a visible save error for a new edit that can't be secured. Preserve existing plaintext only until migration succeeds. The current fallback still writes to backup-eligible preferences, while the privacy copy promises protected storage. If retaining the fallback is a deliberate product choice, please document it accurately in both languages and test the backup behavior before merging.",
-     "id": 4728545282,
-     "kind": "inline",
-     "where": "app/lib/services/server_proxy.dart:195"
-    },
-    {
-     "at": "2026-11-28T19:45:52Z",
-     "author": "zavitax",
-     "body": "The restart behavior is materially better: a failed update is re-migrated and a failed clear now has a persistent marker. Before merging, I'd test the real platform stores too, especially startup with an inaccessible store followed by a successful restart.",
-     "id": 4728549009,
-     "kind": "inline",
-     "where": "app/lib/state/app_state.dart:1465"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI",
    "updated": "2026-11-29T01:34:39Z"
@@ -878,48 +604,7 @@
    ],
    "head": "4e342a0",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:15Z",
-     "author": "zavitax",
-     "body": "The docs corrections and honest partial-release reporting solve real problems. Please split the low-risk docs cleanup from the release-policy change, or validate the workflow with simulated outcomes (no live submission). Reconcile `publish.yml` with #30. The `aes-gcm` removal also needs the corresponding lockfile updates in both Rust crates.",
-     "id": 6093984274,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:15Z",
-     "author": "zavitax",
-     "body": "The portable ZIP and MSI are independent direct downloads; the workflow uploads both before the Partner Center submission. If that late submission fails, this condition discards both already-built packages and can even block creation of a draft. Collect the direct downloads on artifact availability, separately from the MSIX submission gate. Track artifact availability separately from store submission success in the notes/counts.",
-     "id": 4724135509,
-     "kind": "inline",
-     "where": ".github/workflows/publish.yml:1593"
-    },
-    {
-     "at": "2026-11-27T22:34:15Z",
-     "author": "zavitax",
-     "body": "An in-progress staged rollout is live for some users, but listing copy goes live for everyone. This lets the version guard pass while most users can only install the previous version, the case the guard was written for. Show staged releases in the status, but require a matching completed production release for `--commit` without `--anyway`. Please compare the exact version token, not `startsWith` (`1.2.1` also matches `1.2.10`).",
-     "id": 4724135514,
-     "kind": "inline",
-     "where": "tool/push_play_listing.mjs:174"
-    },
-    {
-     "at": "2026-11-28T19:44:42Z",
-     "author": "zavitax",
-     "body": "Confirmed the helper uses an exact version token and requires completed production rollout. All three `node --test` cases passed locally, with no Play calls. That addresses this listing-guard finding.",
-     "id": 4728545313,
-     "kind": "inline",
-     "where": "tool/push_play_listing.mjs:174"
-    },
-    {
-     "at": "2026-11-28T19:45:52Z",
-     "author": "zavitax",
-     "body": "Confirmed the portable ZIP and MSI no longer depend on the submission result. One remaining reporting case: a store upload can succeed and the job later fail (for example, during artifact upload), but `describe_store` reports Not submitted unless both succeed. Please report the submit step's result independently of the job and asset availability; a missing asset can still make the GitHub release a draft. Please split the independent docs/lockfile cleanup from this release workflow change.",
-     "id": 4728549017,
-     "kind": "inline",
-     "where": ".github/workflows/publish.yml:1593"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
    "updated": "2026-11-29T01:27:28Z"
@@ -935,32 +620,7 @@
    ],
    "head": "4b5c8ca",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:17Z",
-     "author": "zavitax",
-     "body": "Prompt cancellation and clearing stuck talking indicators are both useful. Please rebase onto the chosen session fixes and retest as a unit: I found actual merges conflicting with #13, #14, #15, #16, and #29. Also align the PR description with this head: I couldn't find the advertised `handshake_queue` bound in the diff.",
-     "id": 6093984448,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:17Z",
-     "author": "zavitax",
-     "body": "This drains the bounded command channel into an unbounded `VecDeque` during a stalled handshake, and prioritizes that drain over polling the handshake. Repeated commands remove backpressure and can delay progress. Please coalesce state updates or bound pending commands while keeping Disconnect/Shutdown interruptible. Add a test with commands arriving while a handshake is stalled.",
-     "id": 4724135655,
-     "kind": "inline",
-     "where": "core/src/session/mod.rs:505"
-    },
-    {
-     "at": "2026-11-28T19:44:40Z",
-     "author": "zavitax",
-     "body": "Confirmed the pending queue is now capped and state commands are coalesced. On the rebase, preserve #13's outgoing audio drain and #15's abort-on-drop reader guard: this head still starts the old reader. I'd land the selected smaller session fixes first, then test cancellation and reconnect against their combined behavior.",
-     "id": 4728545212,
-     "kind": "inline",
-     "where": "core/src/session/mod.rs:505"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(session): abort connect promptly and expire talking indicators",
    "updated": "2026-11-29T01:28:59Z"
@@ -976,32 +636,7 @@
    ],
    "head": "6944365",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:19Z",
-     "author": "zavitax",
-     "body": "Keeping the look-ahead available for later utterances is a plausible improvement, but the gain needs real-clip evidence against the existing onset/latency tradeoff. Please fix the mute boundary before considering merge.",
-     "id": 6093984593,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:19Z",
-     "author": "zavitax",
-     "body": "While muted, this still pushes the real mic block into the delay ring (and refills it toward 240 ms). `allowed = false` only blocks the current output. If the rider speaks through unmute, the newly open gate can emit samples captured before unmute. Don't put muted samples into the transmit look-ahead, and clear or mark pending audio across the mute boundary. Please test distinguishable samples before/during/after mute at the engine output, not only Paydown's held sample count.",
-     "id": 4724135793,
-     "kind": "inline",
-     "where": "core/src/audio/engine.rs:4257"
-    },
-    {
-     "at": "2026-11-28T19:44:43Z",
-     "author": "zavitax",
-     "body": "Confirmed muted blocks no longer enter the look-ahead and unmute starts with fresh audio. Please keep the end-to-end mute boundary test when integrating. I'd split that privacy fix from the refill policy so the latter can wait for a real-clip before/after measurement of onset recovery and added delay.",
-     "id": 4728545370,
-     "kind": "inline",
-     "where": "core/src/audio/engine.rs:4257"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
    "updated": "2026-11-29T01:24:40Z"
@@ -1015,32 +650,7 @@
    ],
    "head": "06d986d",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:21Z",
-     "author": "zavitax",
-     "body": "Releasing Android media-button ownership when a call ends is a real issue. Please preserve explicit idle learning, but don't leave an idle app with a saved binding ahead of the music player.",
-     "id": 6093984749,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-27T22:34:21Z",
-     "author": "zavitax",
-     "body": "`captureMediaButtons(true)` already means *either* a binding exists *or* learning is active. With a saved media binding, `mediaListening` therefore stays true after the last disconnect, and the service continues reporting an active `STATE_PLAYING` session. Send learning separately (e.g. `callActive || learning`) and test no-call startup, learning/cancel, and last disconnect while an external player owns play/pause.",
-     "id": 4724135925,
-     "kind": "inline",
-     "where": "app/android/app/src/main/kotlin/com/mumbleway/mumbleway/OverlayService.kt:382"
-    },
-    {
-     "at": "2026-11-28T19:45:10Z",
-     "author": "zavitax",
-     "body": "Confirmed a saved binding no longer keeps the idle MediaSession active. One lifecycle gap remains: Settings can be backed out of while Learn is active, and its dispose currently only releases audio. The singleton learner then stays armed, so the native session can keep taking play/pause while idle. Please end learning when the Settings route closes, test that it sends `learnMediaButtons(false)`, and verify handoff to the music player on Android hardware.",
-     "id": 4728546770,
-     "kind": "inline",
-     "where": "app/android/app/src/main/kotlin/com/mumbleway/mumbleway/OverlayService.kt:382"
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
    "updated": "2026-11-29T01:27:09Z"
@@ -1054,24 +664,7 @@
    ],
    "head": "079276b",
    "mergeable": "clean",
-   "new": [
-    {
-     "at": "2026-11-27T22:34:22Z",
-     "author": "zavitax",
-     "body": "Reopening the engine streams after a successful iOS session reactivation addresses a real gap; the diff preserves the listening/capturing choice and skips restart on activation failure. Please get an Xcode iOS build plus a physical-device phone-call/Siri interruption check in both modes, including a call ended during interruption. The fork run didn't build iOS, and the simulator isn't a reliable audio-engine check for this repo.",
-     "id": 6093984864,
-     "kind": "review",
-     "where": "COMMENTED"
-    },
-    {
-     "at": "2026-11-28T19:45:10Z",
-     "author": "zavitax",
-     "body": "This is a candidate for the next batch once the current head passes CI and the physical iPhone check you outlined. Please verify both listening and capture recover after a phone call and Siri, and that ending the call during an interruption doesn't reopen the microphone.",
-     "id": 7244778797,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "fix(ios): mark sessionRebuilt on audio interruption resume",
    "updated": "2026-11-28T19:45:10Z"
@@ -1084,16 +677,7 @@
    ],
    "head": "583786c",
    "mergeable": "unstable",
-   "new": [
-    {
-     "at": "2026-11-28T19:45:10Z",
-     "author": "zavitax",
-     "body": "Validating and retaining damaged identity files fixes a real problem. Before merging, please serialize identity creation/recovery across processes (including two portable Windows launches sharing a profile). Each file is atomic by itself, but the same fixed `.tmp` names and two independent renames let two starts interfere or leave a mismatched pair. Cover two simultaneous starts on an empty directory and interruption between the key and certificate writes. Also keep owner-only permissions on a retained private key when just its certificate is unusable.",
-     "id": 7244778826,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
+   "new": [],
    "state": "open",
    "title": "Keep the client identity instead of losing it to a bad write",
    "updated": "2026-11-29T01:27:29Z"

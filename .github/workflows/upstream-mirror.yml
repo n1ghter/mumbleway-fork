@@ -32,12 +32,13 @@ jobs:
 
       - name: Fast-forward main to upstream
         run: |
-          git fetch -q https://github.com/zavitax/mumbleway.git main
-          git fetch -q origin main
-          if git merge-base --is-ancestor origin/main FETCH_HEAD; then
-            if [ "$(git rev-parse origin/main)" != "$(git rev-parse FETCH_HEAD)" ]; then
-              git push origin FETCH_HEAD:refs/heads/main
-              echo "main -> $(git rev-parse --short FETCH_HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          # Named refs: a second fetch would overwrite FETCH_HEAD.
+          git fetch -q https://github.com/zavitax/mumbleway.git main:refs/remotes/upstream/main
+          git fetch -q origin main:refs/remotes/origin/main
+          if git merge-base --is-ancestor origin/main upstream/main; then
+            if [ "$(git rev-parse origin/main)" != "$(git rev-parse upstream/main)" ]; then
+              git push origin upstream/main:refs/heads/main
+              echo "main -> $(git rev-parse --short upstream/main)" >> "$GITHUB_STEP_SUMMARY"
             fi
           else
             echo "::warning::fork main has commits upstream does not; not touching it"

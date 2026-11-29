@@ -327,6 +327,10 @@ class LRu extends L {
   String get passwordHelp => 'Только если сервер его требует';
 
   @override
+  String get usernameGenerated =>
+      'Имя придумано: устройство не подсказало подходящего. Замените его на своё, чтобы вас узнавали.';
+
+  @override
   String get addingServer => 'Добавление…';
 
   @override
@@ -579,6 +583,13 @@ class LRu extends L {
 
   @override
   String get floatingWindow => 'Показывать плавающее окно вызова';
+
+  @override
+  String get floatingPermissionMissing =>
+      'Нет разрешения «Поверх других приложений», окно не появится.';
+
+  @override
+  String get floatingPermissionGrant => 'Разрешить';
 
   @override
   String get identityFingerprint => 'Отпечаток вашего сертификата';

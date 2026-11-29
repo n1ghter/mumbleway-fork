@@ -6,3 +6,11 @@ Title:
 REFUSED: #2 is by trvkn, not one of ['n1ghter']
 ```
 
+## 2026-11-29T03:00:51Z open_pr # claude/project-thread-wnpxil (run 46218374667)
+
+Title: Probe a live link at once when the network changes
+
+```
+SENT open_pr -> https://github.com/zavitax/mumbleway/pull/62 (head 70b521b)
+```
+

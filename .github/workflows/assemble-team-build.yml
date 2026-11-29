@@ -85,11 +85,16 @@ jobs:
         if: (github.event_name == 'schedule' || inputs.push) && hashFiles('assembled') != ''
         working-directory: fork
         env:
+          PUSH_PAT: ${{ secrets.UPSTREAM_PAT }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          # GITHUB_TOKEN may not push commits that touch .github/workflows;
+          # the owner's PAT (with the `workflow` scope) can.
+          if [ -n "${PUSH_PAT:-}" ]; then git config --unset-all http.https://github.com/.extraheader || true; git remote set-url origin "https://x-access-token:${PUSH_PAT}@github.com/${GITHUB_REPOSITORY}.git"; fi
           git fetch -q origin team-build
           if [ "$(git rev-parse team-build-new^{tree})" = "$(git rev-parse origin/team-build^{tree})" ]; then
             echo "team-build already has this content"; exit 0
           fi
           git push --force-with-lease=team-build:origin/team-build origin team-build-new:refs/heads/team-build
-          gh workflow run team-build.yml --ref team-build -R "$GITHUB_REPOSITORY"
+          # A PAT push starts team-build.yml by itself; a GITHUB_TOKEN push does not.
+          [ -n "${PUSH_PAT:-}" ] || gh workflow run team-build.yml --ref team-build -R "$GITHUB_REPOSITORY"

@@ -31,7 +31,12 @@ jobs:
           fetch-depth: 0
 
       - name: Fast-forward main to upstream
+        env:
+          PUSH_PAT: ${{ secrets.UPSTREAM_PAT }}
         run: |
+          # GITHUB_TOKEN may not push commits that touch .github/workflows;
+          # the owner's PAT (with the `workflow` scope) can.
+          if [ -n "${PUSH_PAT:-}" ]; then git config --unset-all http.https://github.com/.extraheader || true; git remote set-url origin "https://x-access-token:${PUSH_PAT}@github.com/${GITHUB_REPOSITORY}.git"; fi
           # Named refs: a second fetch would overwrite FETCH_HEAD.
           git fetch -q https://github.com/zavitax/mumbleway.git main:refs/remotes/upstream/main
           git fetch -q origin main:refs/remotes/origin/main

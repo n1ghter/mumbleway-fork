@@ -8,9 +8,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'mumbleway.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `allocate_slot`, `app`, `config_to_profile`, `cue_for_moderation`, `cue_for_transition`, `emit`, `from_profile_index`, `from_spec`, `into_spec`, `is_waiting`, `rung_at`, `send_command`, `status_of`, `to_profile`, `to_transmit`, `ui_rights`
+// These functions are ignored because they are not marked as `pub`: `allocate_slot`, `app`, `apply_local_mute`, `config_to_profile`, `cue_for_moderation`, `cue_for_transition`, `decide_remote_mute`, `emit`, `fanout_outgoing`, `from_profile_index`, `from_spec`, `into_spec`, `is_waiting`, `note_local_mute_in`, `prune_outgoing`, `remote_mute_sender_key`, `revoke_remote_mute_for_status`, `rung_at`, `send_command`, `status_of`, `to_profile`, `to_transmit`, `ui_rights`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `App`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 /// Starts the engine. Must be called once before anything else.
 Future<void> startEngine({required StartupOptions options}) =>
@@ -319,6 +319,14 @@ Future<void> removeServer({required String serverId}) =>
 /// Mutes or unmutes the local microphone.
 void setMicrophoneMuted({required bool muted}) =>
     RustLib.instance.api.crateApiMumblewaySetMicrophoneMuted(muted: muted);
+
+/// Records the rider's own mute or unmute without touching the microphone.
+///
+/// For when the app's effective mute differs from the rider's intent — pocket
+/// mode with capture paused — so a hand unmute still revokes a remote mute's
+/// undo grant while the microphone stays closed. See [`note_local_mute_in`].
+void noteLocalMute({required bool muted}) =>
+    RustLib.instance.api.crateApiMumblewayNoteLocalMute(muted: muted);
 
 /// Silences all incoming audio.
 void setDeafened({required bool deafened}) =>

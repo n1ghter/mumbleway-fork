@@ -6,6 +6,10 @@ name: assemble-team-build
 # overwrites team-build and starts team-build.yml there.
 
 on:
+  # Daily: pushes only when every listed branch merges cleanly, so a day with
+  # conflicts just leaves team-build as it was and says why in the summary.
+  schedule:
+    - cron: '40 2 * * *'
   workflow_dispatch:
     inputs:
       push:
@@ -51,10 +55,14 @@ jobs:
           { echo '```'; cat ../result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - name: Overwrite team-build and build it
-        if: inputs.push
+        if: github.event_name == 'schedule' || inputs.push
         working-directory: fork
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git fetch -q origin team-build
+          if [ "$(git rev-parse team-build-new^{tree})" = "$(git rev-parse origin/team-build^{tree})" ]; then
+            echo "team-build already has this content"; exit 0
+          fi
           git push --force-with-lease=team-build:origin/team-build origin team-build-new:refs/heads/team-build
           gh workflow run team-build.yml --ref team-build -R "$GITHUB_REPOSITORY"

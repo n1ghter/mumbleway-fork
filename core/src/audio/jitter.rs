@@ -362,7 +362,13 @@ impl SpeakerBuffer {
         // then behind the play head, but it is a new burst, not a late packet:
         // hold it, and what follows it, until the tail has played out.
         if self.terminator_seq.is_some() && !self.drained_after_terminator {
-            let behind = self.next_seq.is_some_and(|n| sequence < n);
+            // Before anything has played there is no play head yet; a zero at
+            // or below the oldest held packet is then the new burst too,
+            // rather than a replacement for the old burst's own sequence 0.
+            let behind = match self.next_seq {
+                Some(n) => sequence < n,
+                None => self.pending.keys().next().is_some_and(|&f| sequence <= f),
+            };
             if !self.next_burst.is_empty() || (behind && sequence == 0) {
                 if self.next_burst.len() < self.max_buffered_frames() {
                     self.next_burst.push((sequence, opus, terminator));
@@ -881,6 +887,30 @@ mod tests {
         }
         assert_eq!(b.late_packets, 0, "the new burst was dropped as late");
 
+        for _ in 0..40 {
+            b.pop(&mut out);
+        }
+        assert_eq!(b.decoded_total, 12, "a frame of either burst was lost");
+        assert!(b.is_finished());
+    }
+
+    #[test]
+    fn a_re_key_from_zero_before_anything_played_keeps_both() {
+        // Both bursts land while the receive buffer is still filling, before
+        // the first pop: there is no play head yet.
+        let packets = frames(12);
+        let mut b = SpeakerBuffer::new().unwrap();
+        for (i, p) in packets.iter().take(5).enumerate() {
+            b.push(seq(i), p.clone(), false);
+        }
+        b.push(seq(5), packets[5].clone(), true);
+        assert!(b.play_slot().is_none());
+        for (i, p) in packets.iter().skip(6).enumerate() {
+            b.push(seq(i), p.clone(), i == 5);
+        }
+        assert_eq!(b.buffered(), 6, "the new burst overwrote the old one");
+
+        let mut out = vec![0.0f32; FRAME_SAMPLES];
         for _ in 0..40 {
             b.pop(&mut out);
         }

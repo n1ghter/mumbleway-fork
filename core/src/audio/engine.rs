@@ -1681,14 +1681,16 @@ impl AudioShared {
 
     /// Fixes the bitrate, or hands it to the link. A server's cap still
     /// applies on top of either — see [`Self::bitrate_budget`].
+    ///
+    /// The rate is published while the mode lock is held, here and in
+    /// [`Self::report_link`], so an Auto update already in flight cannot land
+    /// after a rider's fixed choice and stay in force.
     pub fn set_bitrate_mode(&self, mode: BitrateMode) {
-        let bps = {
-            let mut m = self.bitrate_mode.lock();
-            m.0 = mode;
-            match mode {
-                BitrateMode::Fixed(bps) => bps,
-                BitrateMode::Auto => m.1.bps(),
-            }
+        let mut m = self.bitrate_mode.lock();
+        m.0 = mode;
+        let bps = match mode {
+            BitrateMode::Fixed(bps) => bps,
+            BitrateMode::Auto => m.1.bps(),
         };
         self.set_preferred_bitrate(bps);
     }
@@ -1704,12 +1706,10 @@ impl AudioShared {
     /// connection; ignored while the rate is fixed, so a rider who chose a
     /// number gets that number. Returns the rate now preferred.
     pub fn report_link(&self, link: LinkReport) -> u32 {
-        let bps = {
-            let mut m = self.bitrate_mode.lock();
-            match m.0 {
-                BitrateMode::Fixed(bps) => return bps,
-                BitrateMode::Auto => m.1.update(Instant::now(), link),
-            }
+        let mut m = self.bitrate_mode.lock();
+        let bps = match m.0 {
+            BitrateMode::Fixed(bps) => return bps,
+            BitrateMode::Auto => m.1.update(Instant::now(), link),
         };
         self.set_preferred_bitrate(bps);
         bps
@@ -4721,6 +4721,33 @@ mod tests {
             assert_eq!(b.bitrate_bps, q.bitrate() as u32, "{q:?} with no cap");
             assert!(!b.capped);
             assert_eq!(shared.encoder_bitrate_bps(), q.bitrate() as u32);
+        }
+    }
+
+    #[test]
+    fn a_fixed_choice_is_never_overwritten_by_an_auto_update_in_flight() {
+        let lossy = LinkReport {
+            loss_up: Some(0.2),
+            ..Default::default()
+        };
+        for _ in 0..50 {
+            let shared = std::sync::Arc::new(AudioShared::new());
+            shared.set_bitrate_mode(BitrateMode::Auto);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let auto = {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        shared.report_link(lossy);
+                    }
+                })
+            };
+            barrier.wait();
+            shared.set_bitrate_mode(BitrateMode::Fixed(48_000));
+            auto.join().unwrap();
+            assert_eq!(shared.preferred_bitrate_bps(), 48_000);
         }
     }
 

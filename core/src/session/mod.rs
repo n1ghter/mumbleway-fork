@@ -673,7 +673,7 @@ impl Session {
         // Apply any resync nonce or nonce request received during the handshake
         // before `state.crypt` moves into `VoiceSocket`.
         let mut no_udp = None;
-        flush_pending_crypt(&mut state, &mut no_udp, &mut writer).await?;
+        flush_pending_crypt(&mut state, &mut no_udp, voice_peer.is_some(), &mut writer).await?;
 
         // The announcement is not sent here. It goes out on the first health
         // tick, from the same code that repeats it — see `run_connected`. That
@@ -807,7 +807,7 @@ impl Session {
                     // Applied here because this is where the cipher is: the UDP
                     // socket owns it while one exists, and `state.crypt` only
                     // before the socket is built.
-                    flush_pending_crypt(state, udp, writer).await?;
+                    flush_pending_crypt(state, udp, voice_peer.is_some(), writer).await?;
                 }
 
                 // --- UDP voice ---------------------------------------------
@@ -960,7 +960,7 @@ impl Session {
                     }
                     // Try UDP again if its socket died earlier.
                     if udp.is_none() && state.udp_retry.is_due(now) {
-                        if let (Some(peer), Some(crypt)) = (voice_peer, state.crypt.take()) {
+                        if let Some((peer, crypt)) = take_cipher_for_retry(voice_peer, state) {
                             match VoiceSocket::try_bind(peer, crypt).await {
                                 Ok(mut s) => {
                                     // Back on the tunnel until a pong proves it.
@@ -2431,9 +2431,10 @@ fn apply_crypt_setup(state: &mut LiveState, m: mumble::CryptSetup, now: Instant)
 async fn flush_pending_crypt(
     state: &mut LiveState,
     udp: &mut Option<VoiceSocket>,
+    has_peer: bool,
     writer: &mut ControlWriter,
 ) -> Result<()> {
-    apply_pending_cipher(state, udp, Instant::now());
+    apply_pending_cipher(state, udp, has_peer, Instant::now());
     if let Some(iv) = state.pending_decrypt_iv.take() {
         let applied = match udp.as_mut() {
             Some(s) => s.set_decrypt_iv(&iv),
@@ -2463,19 +2464,39 @@ async fn flush_pending_crypt(
 }
 
 /// Hands a queued full rekey to the open UDP socket. With no socket open the
-/// cipher stays in `state.crypt` for the next bind, and a bind is scheduled:
-/// a `CryptSetup` that arrives after `ServerSync` found no cipher at the
-/// initial bind, and nothing else would ever try UDP for this session.
-fn apply_pending_cipher(state: &mut LiveState, udp: &mut Option<VoiceSocket>, now: Instant) {
+/// cipher stays in `state.crypt` for the next bind, and — when there is a UDP
+/// peer at all — a bind is scheduled: a `CryptSetup` that arrives after
+/// `ServerSync` found no cipher at the initial bind, and nothing else would
+/// ever try UDP for this session. Without a peer (voice tunnelled on purpose)
+/// nothing is scheduled; the cipher stays for the tunnel's nonce replies.
+fn apply_pending_cipher(
+    state: &mut LiveState,
+    udp: &mut Option<VoiceSocket>,
+    has_peer: bool,
+    now: Instant,
+) {
     if let Some(crypt) = state.pending_crypt.take() {
         match udp.as_mut() {
             Some(s) => {
                 s.set_crypt(crypt);
                 state.crypt = None;
             }
-            None => state.udp_retry.arm(now),
+            None if has_peer => state.udp_retry.arm(now),
+            None => {}
         }
     }
+}
+
+/// The peer and cipher for a UDP retry, or nothing. The cipher is taken only
+/// once a peer is known, so a session without one keeps it for answering the
+/// server's nonce requests over the tunnel.
+fn take_cipher_for_retry(
+    voice_peer: Option<std::net::SocketAddr>,
+    state: &mut LiveState,
+) -> Option<(std::net::SocketAddr, CryptState)> {
+    let peer = voice_peer?;
+    let crypt = state.crypt.take()?;
+    Some((peer, crypt))
 }
 
 /// Our answer to a server's empty `CryptSetup`: our encrypt nonce, which is
@@ -2586,7 +2607,7 @@ mod tests {
         };
         apply_crypt_setup(&mut state, msg, t0).unwrap();
         let mut udp: Option<VoiceSocket> = None;
-        apply_pending_cipher(&mut state, &mut udp, t0);
+        apply_pending_cipher(&mut state, &mut udp, true, t0);
 
         assert!(state.pending_crypt.is_none());
         assert!(state.crypt.is_some(), "the cipher waits for the bind");
@@ -2594,6 +2615,31 @@ mod tests {
             state.udp_retry.is_due(t0),
             "the next health tick must open the voice socket"
         );
+    }
+
+    #[test]
+    fn a_tunnel_only_session_keeps_its_cipher_through_health_ticks() {
+        // No UDP peer: voice is tunnelled on purpose, through a proxy say.
+        let mut state = LiveState::new();
+        let t0 = Instant::now();
+        let msg = mumble::CryptSetup {
+            key: Some(vec![0x11u8; 16].into()),
+            client_nonce: Some(vec![0x22u8; 16].into()),
+            server_nonce: Some(vec![0x33u8; 16].into()),
+        };
+        apply_crypt_setup(&mut state, msg, t0).unwrap();
+        let mut udp: Option<VoiceSocket> = None;
+        apply_pending_cipher(&mut state, &mut udp, false, t0);
+        assert!(!state.udp_retry.is_due(t0), "no peer, nothing to bind");
+
+        // What every health tick does when no socket is open.
+        for s in 1..=5 {
+            assert!(!state.udp_retry.is_due(t0 + Duration::from_secs(s)));
+            assert!(take_cipher_for_retry(None, &mut state).is_none());
+        }
+        let crypt = state.crypt.as_ref().expect("the cipher was dropped");
+        // A later nonce request can still be answered from it.
+        assert_eq!(crypt.encrypt_iv(), &[0x22u8; 16]);
     }
 
     #[test]

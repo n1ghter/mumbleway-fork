@@ -946,6 +946,7 @@
   "dehissSpectral": "Learn the hiss and subtract it",
   "dehissSpectralBody": "Measures the noise while nobody is talking and removes it frequency by frequency, so hiss goes from under speech as well as from the gaps. The strongest option, and the one that can leave a faint flicker behind it.",
   "serverBusyChange": "Disconnect from this server before changing or removing it.",
+  "secretNotSaved": "The password could not be saved to this device's secure storage, so it will be forgotten when the app closes. Open the entry and save it again.",
   "disconnectFirst": "Disconnect first",
   "diagLog": "Engine log",
   "diagLogProblems": "Problems only",

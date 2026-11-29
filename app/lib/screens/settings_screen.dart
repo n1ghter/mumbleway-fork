@@ -13,6 +13,7 @@ import '../services/overlay.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../services/proxy.dart';
+import '../services/secret_store.dart';
 import '../services/server_proxy.dart';
 import '../widgets/proxy_editor.dart';
 import '../services/site_links.dart';
@@ -1330,6 +1331,7 @@ class _ServerProxyTileState extends State<_ServerProxyTile> {
             defaultProxySummary(l, proxies.mode, proxies.custom),
           ),
           onTap: () async {
+            final messenger = ScaffoldMessenger.of(context);
             final choice = await showProxyEditor(
               context,
               defaultMode: proxies.mode,
@@ -1340,6 +1342,9 @@ class _ServerProxyTileState extends State<_ServerProxyTile> {
               mode: choice!.defaultMode!,
               proxy: choice.proxy,
             );
+            if (SecretStore.instance.takeUnsaved()) {
+              showError(messenger, l.secretNotSaved);
+            }
             // Idle servers pick the new route up at once; a live one would be
             // dropped mid-conversation by a settings screen, which is not a
             // thing a settings screen should do.

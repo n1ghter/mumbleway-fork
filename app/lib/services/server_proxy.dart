@@ -184,15 +184,23 @@ class ServerProxies {
     // whose last change did not reach the store. This one leaves it when its
     // write succeeds and joins it when it fails; every other entry — another
     // proxy whose write failed earlier — is kept as it is.
+    //
+    // Where a store exists, a login it refused is **not** put in preferences
+    // in the clear: it is kept in memory for this run and reported, and the
+    // fallback gets an explicit empty entry instead — the same mark a failed
+    // clear leaves — so the store's older copy cannot come back on restart;
+    // `load` finishes the delete. Only a platform with no store at all keeps
+    // the login itself in preferences.
     final fallback = _decodeCredentials(prefs.getString(_prefsCredentials));
     if (secretOk && !SecretStore.instance.lastReadFailed) {
       fallback.remove(key);
+    } else if (!empty && fallback[key] == _credentials[key]) {
+      // Already in preferences from before migration: leave it be.
+    } else if (empty || SecretStore.instance.isAvailable) {
+      fallback[key] = (user: null, password: null);
+      if (!empty) SecretStore.instance.noteUnsaved();
     } else {
-      // A failed clear is kept as an explicit empty entry, so the store's
-      // older copy cannot come back on restart; `load` finishes the delete.
-      fallback[key] = empty
-          ? (user: null, password: null)
-          : _credentials[key]!;
+      fallback[key] = _credentials[key]!;
     }
     if (fallback.isEmpty) {
       if (prefs.containsKey(_prefsCredentials)) {

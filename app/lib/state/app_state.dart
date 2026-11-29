@@ -662,6 +662,11 @@ class AppState extends ChangeNotifier {
   final Map<String, ServerRuntime> runtimes = {};
   final Map<String, String> _storedServerSecrets = {};
   final Set<String> _pendingSecretDeletes = {};
+
+  /// Passwords found in preferences at load that have not reached the store
+  /// yet — from before migration, or from a platform run with no store. Only
+  /// these may stay in preferences while a store exists; see [_persist].
+  final Map<String, String> _legacyPlaintext = {};
   static const _prefsPendingSecretDeletes = 'mumbleway.pendingSecretDeletes';
   bool _secretsLoaded = false;
   bool _probedSecrets = false;
@@ -1458,12 +1463,14 @@ class AppState extends ChangeNotifier {
     }
 
     final raw = prefs.getStringList(_prefsKey) ?? const [];
+    _legacyPlaintext.clear();
     final toMigrate = <String, String>{};
     var stripLegacyPasswords = false;
     servers.clear();
     for (final item in raw) {
       final json = jsonDecode(item) as Map<String, dynamic>;
       var s = SavedServer.fromJson(json);
+      if ((s.password ?? '').isNotEmpty) _legacyPlaintext[s.localId] = s.password!;
       if (secretAvailable) {
         if (json.containsKey('password')) {
           stripLegacyPasswords = true;
@@ -1622,7 +1629,33 @@ class AppState extends ChangeNotifier {
         writeOk = false;
       }
     }
-    final stripPasswords = !readFailed && writeOk && deleteOk;
+    // Per entry: which passwords may stay in preferences.
+    //
+    // * In the store already — never in preferences.
+    // * No store on this platform — preferences are the only place there is.
+    // * A store that refused, or could not be read — only a password that was
+    //   already in preferences from before migration stays there. A password
+    //   the rider has just entered is **not** written to backup-eligible
+    //   preferences in the clear: it is kept in memory for this run, retried
+    //   on the next save, and reported. Its older copy in the store is marked
+    //   for deletion, so a restart cannot quietly bring back the password the
+    //   rider replaced.
+    final storeAbsent = !SecretStore.instance.isAvailable;
+    final keepInPrefs = <String>{};
+    for (final s in servers) {
+      final pw = s.password;
+      if (pw == null || pw.isEmpty) continue;
+      if (_secretsLoaded && _storedServerSecrets[s.localId] == pw) {
+        _legacyPlaintext.remove(s.localId);
+        continue;
+      }
+      if (storeAbsent || _legacyPlaintext[s.localId] == pw) {
+        keepInPrefs.add(s.localId);
+        continue;
+      }
+      _pendingSecretDeletes.add(s.localId);
+      SecretStore.instance.noteUnsaved();
+    }
     if (_pendingSecretDeletes.isEmpty) {
       await prefs.remove(_prefsPendingSecretDeletes);
     } else {
@@ -1638,7 +1671,7 @@ class AppState extends ChangeNotifier {
       _prefsKey,
       servers.map((s) {
         final json = s.toJson();
-        if (stripPasswords) json.remove('password');
+        if (!keepInPrefs.contains(s.localId)) json.remove('password');
         return jsonEncode(json);
       }).toList(),
     );

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../l10n/app_localizations.dart';
+import '../services/secret_store.dart';
 import '../services/server_proxy.dart';
 import '../src/rust/api/mumbleway.dart';
 import '../state/app_state.dart';
@@ -522,6 +523,12 @@ class _AddServerScreenState extends State<AddServerScreen> {
     if (error != null) {
       showError(ScaffoldMessenger.of(context), error);
       return;
+    }
+    // Everything else was saved, so the screen still closes; the password
+    // lives for this run and the rider is told to save it again. Staying open
+    // would invite a second Save, which for a new entry adds a duplicate.
+    if (SecretStore.instance.takeUnsaved()) {
+      showError(ScaffoldMessenger.of(context), L.of(context).secretNotSaved);
     }
     Navigator.pop(context);
   }

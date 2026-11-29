@@ -7,6 +7,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'l10n/app_localizations.dart';
 import 'screens/add_server_screen.dart';
 import 'services/deep_links.dart';
+import 'services/secret_store.dart';
 import 'services/server_proxy.dart';
 import 'src/rust/api/mumbleway.dart';
 import 'services/qr_intake.dart';
@@ -179,8 +180,11 @@ class _MumbleWayAppState extends State<MumbleWayApp>
     );
     await _state.reregisterIdleServers();
     if (!navigator.mounted) return;
+    final unsaved = SecretStore.instance.takeUnsaved();
     ScaffoldMessenger.maybeOf(navigator.context)?.showSnackBar(
-      SnackBar(content: Text(l.proxyLinkAdded)),
+      SnackBar(
+        content: Text(unsaved ? l.secretNotSaved : l.proxyLinkAdded),
+      ),
     );
   }
 

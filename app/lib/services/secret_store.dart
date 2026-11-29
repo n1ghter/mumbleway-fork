@@ -19,6 +19,7 @@ class SecretStore {
 
   bool _isAvailable = false;
   bool _lastReadFailed = false;
+  bool _unsaved = false;
 
   /// Whether the native `mumbleway/secrets` store responded on the last check.
   bool get isAvailable => _isAvailable;
@@ -26,6 +27,22 @@ class SecretStore {
   /// Whether the last [readAll] reached the native store but failed to read or
   /// decrypt existing secrets.
   bool get lastReadFailed => _lastReadFailed;
+
+  /// Records that a secret the rider just entered could not be stored.
+  ///
+  /// Only where a native store exists: there a failed write is reported and
+  /// the value kept in memory for this run, rather than written to backup-
+  /// eligible preferences in the clear. Plaintext preferences remain the
+  /// fallback only on platforms with no store at all.
+  void noteUnsaved() => _unsaved = true;
+
+  /// Whether a secret went unsaved since the last call, clearing the flag, so
+  /// the screen that saved it can say so once.
+  bool takeUnsaved() {
+    final unsaved = _unsaved;
+    _unsaved = false;
+    return unsaved;
+  }
 
   static BinaryMessenger? _messengerOrNull() {
     try {
@@ -119,5 +136,6 @@ class SecretStore {
   void resetForTesting() {
     _isAvailable = false;
     _lastReadFailed = false;
+    _unsaved = false;
   }
 }

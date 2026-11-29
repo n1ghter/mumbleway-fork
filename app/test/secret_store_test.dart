@@ -183,7 +183,9 @@ void main() {
       await Future<void>.delayed(Duration.zero);
     });
 
-    test('an update that fails to reach the store survives a restart', () async {
+    test(
+        'an update the store refuses is reported, kept out of preferences, '
+        'and does not bring back the old password', () async {
       final state = AppState();
       addTearDown(state.dispose);
       await state.addNewServer(
@@ -197,25 +199,88 @@ void main() {
       );
       expect(backing['server:voice.example:64738'], 'first');
 
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
+
       failWrites = true;
       await state.updateServer(
         state.servers.single.copyWith(password: 'second'),
       );
       expect(backing['server:voice.example:64738'], 'first');
+      // Reported once, and still usable for this run.
+      expect(SecretStore.instance.takeUnsaved(), isTrue);
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
+      expect(state.servers.single.password, 'second');
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys()) {
+        expect('${prefs.get(key)}', isNot(contains('second')), reason: key);
+      }
 
-      // Restart with the store healthy again: the newer edit wins over the
-      // store's older copy and is moved into the store.
+      // Restart with the store healthy again: neither the unsaved edit nor
+      // the password it replaced comes back, and the stale copy is deleted.
       failWrites = false;
       final reloaded = AppState();
       addTearDown(reloaded.dispose);
       await reloaded.loadServersForTesting();
-      expect(reloaded.servers.single.password, 'second');
-      expect(backing['server:voice.example:64738'], 'second');
-      final prefs = await SharedPreferences.getInstance();
-      expect(
-        prefs.getStringList('mumbleway.servers')!.single,
-        isNot(contains('second')),
+      expect(reloaded.servers.single.password, isNull);
+      expect(backing.containsKey('server:voice.example:64738'), isFalse);
+      expect(prefs.getStringList('mumbleway.pendingSecretDeletes'), isNull);
+
+      await Future<void>.delayed(Duration.zero);
+    });
+
+    test('an unsaved password is stored by the next save that succeeds', () async {
+      final state = AppState();
+      addTearDown(state.dispose);
+      failWrites = true;
+      await state.addNewServer(
+        SavedServer(
+          name: 'Club',
+          host: 'voice.example',
+          port: 64738,
+          username: 'rider',
+          password: 'typed',
+        ),
       );
+      expect(SecretStore.instance.takeUnsaved(), isTrue);
+      expect(backing, isEmpty);
+
+      failWrites = false;
+      await state.updateServer(state.servers.single.copyWith(name: 'Club 2'));
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
+      expect(backing['server:voice.example:64738'], 'typed');
+
+      final reloaded = AppState();
+      addTearDown(reloaded.dispose);
+      await reloaded.loadServersForTesting();
+      expect(reloaded.servers.single.password, 'typed');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getStringList('mumbleway.pendingSecretDeletes'), isNull);
+
+      await Future<void>.delayed(Duration.zero);
+    });
+
+    test('with no native store, passwords stay in preferences', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(secretsChannel, null);
+      SecretStore.instance.resetForTesting();
+      final state = AppState();
+      addTearDown(state.dispose);
+      await state.addNewServer(
+        SavedServer(
+          name: 'Club',
+          host: 'voice.example',
+          port: 64738,
+          username: 'rider',
+          password: 'only-here',
+        ),
+      );
+      expect(SecretStore.instance.isAvailable, isFalse);
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
+
+      final reloaded = AppState();
+      addTearDown(reloaded.dispose);
+      await reloaded.loadServersForTesting();
+      expect(reloaded.servers.single.password, 'only-here');
 
       await Future<void>.delayed(Duration.zero);
     });
@@ -396,11 +461,15 @@ void main() {
         expect(channelCalls, isNot(contains('deleteKeys')));
         expect(backing, {'server:protected.example:64738': 'still-in-native-store'});
 
+        // The new password is not written to preferences in the clear; it is
+        // kept for this run and reported.
+        expect(SecretStore.instance.takeUnsaved(), isTrue);
+        expect(state.servers.single.password, 'second-password');
         final prefs = await SharedPreferences.getInstance();
         final stored = prefs.getStringList('mumbleway.servers')!;
         expect(stored, hasLength(1));
         final json = jsonDecode(stored.single) as Map<String, dynamic>;
-        expect(json['password'], 'second-password');
+        expect(json.containsKey('password'), isFalse);
 
         await Future<void>.delayed(Duration.zero);
       },
@@ -433,28 +502,35 @@ void main() {
       tunnelVoice: false,
     );
 
-    test('A failing, then B succeeding, keeps A across a restart', () async {
+    test('A refused, then B succeeding: A is reported and B keeps A\'s mark',
+        () async {
       failWrites = true;
       await ServerProxies.instance.rememberCredentials(proxyA);
+      expect(SecretStore.instance.takeUnsaved(), isTrue);
+      expect(ServerProxies.instance.withCredentials(bare(proxyA)).password,
+          'pass-a', reason: 'kept in memory for this run');
       failWrites = false;
       await ServerProxies.instance.rememberCredentials(proxyB);
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
 
       final prefs = await SharedPreferences.getInstance();
       final fallback = prefs.getString('mumbleway.proxyAuth');
-      expect(fallback, contains('pass-a'), reason: "B's success dropped A");
+      expect(fallback, contains('10.0.0.10'), reason: "B's success dropped A");
+      expect(fallback, isNot(contains('pass-a')));
       expect(fallback, isNot(contains('pass-b')));
 
-      // Restart with the store healthy: A is recovered and moved into it.
+      // Restart: A was never stored, B was.
       await ServerProxies.instance.load();
       expect(ServerProxies.instance.withCredentials(bare(proxyA)).password,
-          'pass-a');
+          isNull);
       expect(ServerProxies.instance.withCredentials(bare(proxyB)).password,
           'pass-b');
-      expect(backing.keys.where((k) => k.startsWith('proxy:')), hasLength(2));
+      expect(backing.keys.where((k) => k.startsWith('proxy:')), hasLength(1));
       expect(prefs.containsKey('mumbleway.proxyAuth'), isFalse);
     });
 
-    test('a newer fallback edit wins over the store on restart', () async {
+    test('a refused edit does not bring back the old login on restart',
+        () async {
       await ServerProxies.instance.rememberCredentials(proxyA);
       failWrites = true;
       await ServerProxies.instance.rememberCredentials(
@@ -468,10 +544,28 @@ void main() {
         ),
       );
       failWrites = false;
+      expect(SecretStore.instance.takeUnsaved(), isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('mumbleway.proxyAuth'), isNot(contains('pass-a')));
 
       await ServerProxies.instance.load();
       expect(ServerProxies.instance.withCredentials(bare(proxyA)).password,
-          'pass-a2');
+          isNull);
+      expect(backing.keys.where((k) => k.startsWith('proxy:')), isEmpty);
+    });
+
+    test('a legacy login is kept when re-saving it is refused', () async {
+      SharedPreferences.setMockInitialValues({
+        'mumbleway.proxyAuth': jsonEncode({
+          'socks5://10.0.0.10:1080': {'u': 'user-a', 'p': 'pass-a'},
+        }),
+      });
+      failWrites = true;
+      await ServerProxies.instance.load();
+      await ServerProxies.instance.rememberCredentials(proxyA);
+      expect(SecretStore.instance.takeUnsaved(), isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('mumbleway.proxyAuth'), contains('pass-a'));
     });
 
     test('a clear that fails to reach the store survives a restart', () async {
@@ -618,8 +712,8 @@ void main() {
         expect(resolved.username, 'legacy-proxy-user');
         expect(resolved.password, 'legacy-proxy-password');
 
-        // Editing proxy credentials while the store is unreadable keeps them in
-        // SharedPreferences instead of clobbering or clearing the key.
+        // Editing proxy credentials while the store is unreadable neither
+        // clobbers the store nor writes the new login in the clear.
         await ServerProxies.instance.rememberCredentials(
           const ServerProxy(
             scheme: ProxyScheme.socks5,
@@ -631,10 +725,14 @@ void main() {
           ),
         );
         expect(channelCalls, ['readAll']);
-        expect(prefs.containsKey('mumbleway.proxyAuth'), isTrue);
+        expect(SecretStore.instance.takeUnsaved(), isTrue);
         expect(
           prefs.getString('mumbleway.proxyAuth'),
-          contains('new-password'),
+          contains('legacy-proxy-password'),
+        );
+        expect(
+          prefs.getString('mumbleway.proxyAuth'),
+          isNot(contains('new-password')),
         );
       },
     );

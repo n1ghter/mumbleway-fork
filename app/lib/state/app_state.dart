@@ -2960,8 +2960,7 @@ class AppState extends ChangeNotifier {
   ///
   /// The panel counts this down, which is the one part of pocket mode a rider
   /// cannot hear: the two falling tones say it *has* closed, and this says it
-  /// is about to. Full again whenever anybody speaks, which is what makes the
-  /// bar refill rather than drift.
+  /// is about to. It refills when the rider speaks or holds transmit.
   int get captureIdleLeft =>
       (captureIdleSeconds - _quietSeconds).clamp(0, captureIdleSeconds);
 
@@ -3007,12 +3006,10 @@ class AppState extends ChangeNotifier {
 
   /// One second gone. Count it, or start the count again.
   void _captureIdleTick() {
-    // Reluctant on purpose. Each transition renegotiates an SCO link, which
-    // is a second or two and audible in the helmet, so flapping through a
-    // conversation would be worse than staying narrowband for all of it —
-    // which is also why somebody else talking holds it open. A rider
-    // listening to an answer is in the middle of a conversation.
-    if (_voiceSinceTick || _transmitting || _anyoneSpeaking) {
+    // Only local speech or an explicit transmit hold extends capture. The
+    // speaker meters include every incoming sound, even a short beep; playback
+    // should not keep the rider's microphone open.
+    if (_voiceSinceTick || _transmitting) {
       _voiceSinceTick = false;
       _quietSeconds = 0;
       return;
@@ -3027,10 +3024,6 @@ class AppState extends ChangeNotifier {
     _riderWantsMic = false;
     unawaited(_reconcileCapture());
   }
-
-  /// Whether anybody is being heard right now, on any server.
-  bool get _anyoneSpeaking =>
-      runtimes.values.any((rt) => rt.speakerLevels.isNotEmpty);
 
   /// Whether a diagnostic recording is running.
   ///

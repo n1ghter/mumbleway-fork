@@ -742,6 +742,9 @@ pub struct AudioShared {
     /// acts. A flag as well as a generation bump so that a device reporting the
     /// same failure repeatedly asks once.
     reopen_pending: AtomicBool,
+    /// iOS has yielded the audio session to another system activity. Keep
+    /// the call's intent, but do not attempt to open hardware until it ends.
+    platform_interrupted: AtomicBool,
 
     /// Bumped by every capture callback, watched by the device thread.
     ///
@@ -1560,6 +1563,7 @@ impl AudioShared {
             // asking for it. See `capture_wanted`.
             capture_wanted: AtomicBool::new(true),
             reopen_pending: AtomicBool::new(false),
+            platform_interrupted: AtomicBool::new(false),
             capture_ticks: AtomicU64::new(0),
             playing_speakers: AtomicU32::new(0),
             jitter_target_frames: AtomicUsize::new(DEFAULT_TARGET_FRAMES),
@@ -2789,7 +2793,7 @@ impl AudioShared {
         }
         // Nothing to rebuild until the devices are wanted at all; the next open
         // reads the flag.
-        if !self.audio_wanted() {
+        if !self.audio_wanted() || self.platform_interrupted() {
             return false;
         }
         // Cleared before the request rather than after the answer, for the
@@ -2858,13 +2862,38 @@ impl AudioShared {
     pub fn request_reopen(&self) {
         // A stream that errors on the way down, after the devices were given
         // back on purpose, is not a fault to recover from.
-        if !self.audio_wanted() {
+        if !self.audio_wanted() || self.platform_interrupted() {
+            return;
+        }
+        let _guard = self.device_wake.lock();
+        if !self.audio_wanted() || self.platform_interrupted() {
             return;
         }
         if self.reopen_pending.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.device_generation.fetch_add(1, Ordering::Release);
+        self.device_changed.notify_all();
+    }
+
+    fn platform_interrupted(&self) -> bool {
+        self.platform_interrupted.load(Ordering::Acquire)
+    }
+
+    /// Suspends hardware recovery while Siri or a phone call owns iOS audio.
+    /// An ending interruption wakes the worker only to reconcile current
+    /// intent, not the capture request that was active when it started.
+    pub fn set_platform_audio_interrupted(&self, interrupted: bool) {
         let _guard = self.device_wake.lock();
+        if self
+            .platform_interrupted
+            .swap(interrupted, Ordering::AcqRel)
+            == interrupted
+        {
+            return;
+        }
+        self.reopen_pending
+            .store(!interrupted && self.audio_wanted(), Ordering::Release);
         self.device_generation.fetch_add(1, Ordering::Release);
         self.device_changed.notify_all();
     }
@@ -3271,6 +3300,20 @@ impl AudioEngine {
 
                 while dev_shared.is_running() {
                     let generation = dev_shared.device_generation();
+                    if dev_shared.platform_interrupted() {
+                        if streams.take().is_some() {
+                            tracing::info!("audio streams suspended for platform interruption");
+                        }
+                        if generation != applied && !dev_shared.audio_wanted() {
+                            dev_shared.discard_in_flight();
+                        }
+                        opened_at = None;
+                        last_ticks = 0;
+                        failed_reopen = None;
+                        applied = generation;
+                        dev_shared.await_device_change(applied, IDLE_WAKE);
+                        continue;
+                    }
                     let retry_delay = failed_reopen.and_then(|retry| {
                         retry.delay(
                             generation,
@@ -3309,6 +3352,12 @@ impl AudioEngine {
                         let (input, output) = dev_shared.devices();
                         config.input_device = input;
                         config.output_device = output;
+
+                        // The reopen throttle can overlap an interruption.
+                        // Re-read the platform owner before touching devices.
+                        if dev_shared.platform_interrupted() {
+                            continue;
+                        }
 
                         // Always closed first, whether this is a shutdown or a
                         // change of device: some drivers, and most Bluetooth
@@ -3374,6 +3423,7 @@ impl AudioEngine {
                     } else if retry_due {
                         if !dev_shared.audio_wanted()
                             || !dev_shared.tap_input_wanted()
+                            || dev_shared.platform_interrupted()
                             || dev_shared.device_generation() != generation
                         {
                             failed_reopen = None;
@@ -6681,6 +6731,41 @@ mod tests {
         assert_eq!(tap.delay(7, true, false, due), None, "taps were disarmed");
         assert_eq!(tap.delay(7, false, true, due), None, "audio was released");
         assert_eq!(tap.delay(8, true, true, due), None, "capture mode changed");
+    }
+
+    #[test]
+    fn an_interruption_blocks_reopens_but_keeps_current_capture_intent() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        shared.request_reopen();
+        shared.set_platform_audio_interrupted(true);
+        let held = shared.device_generation();
+
+        assert!(shared.platform_interrupted());
+        assert!(!shared.take_reopen_request(), "a queued reopen survived");
+        shared.request_reopen();
+        assert!(
+            !shared.set_capture_wanted(false),
+            "must not wait for an open"
+        );
+        assert!(!shared.capture_wanted(), "the Pocket timeout was forgotten");
+        assert_eq!(shared.device_generation(), held);
+
+        shared.set_platform_audio_interrupted(false);
+        assert!(!shared.platform_interrupted());
+        assert!(shared.device_generation() > held);
+        assert!(shared.take_reopen_request());
+    }
+
+    #[test]
+    fn ending_an_interruption_does_not_restore_released_audio() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        shared.set_platform_audio_interrupted(true);
+        shared.set_audio_wanted(false);
+        shared.set_platform_audio_interrupted(false);
+        assert!(!shared.audio_wanted());
+        assert!(!shared.take_reopen_request());
     }
 
     #[test]

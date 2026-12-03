@@ -115,6 +115,9 @@ class AudioSessionBridge {
   /// session so the engine knows to reopen its streams.
   void Function(bool sessionRebuilt)? onResumed;
 
+  void Function()? onInterruptionBegan;
+  bool Function()? shouldResumeInterruptedAudio;
+
   bool _handlerInstalled = false;
 
   /// Whether this platform has something to arrange before the microphone
@@ -172,6 +175,13 @@ class AudioSessionBridge {
     if (_handlerInstalled) return;
     _handlerInstalled = true;
     _channel.setMethodCallHandler((call) async {
+      if (call.method == 'interruptionBegan') {
+        onInterruptionBegan?.call();
+        return null;
+      }
+      if (call.method == 'shouldResumeInterruptedAudio') {
+        return shouldResumeInterruptedAudio?.call() ?? false;
+      }
       if (call.method == 'resumed') {
         final args = call.arguments;
         final sessionRebuilt = args is Map && args['sessionRebuilt'] == true;

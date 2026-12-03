@@ -349,27 +349,50 @@ const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 /// of a call whose device really is gone.
 const REOPEN_RETRIES: u8 = 5;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReopenTarget {
+    Pair,
+    TapInput,
+}
+
 #[derive(Clone, Copy)]
 struct FailedReopen {
     generation: u64,
+    target: ReopenTarget,
     remaining: u8,
     due: Instant,
 }
 
 impl FailedReopen {
-    fn schedule(previous: Option<Self>, generation: u64, now: Instant) -> Option<Self> {
-        let remaining = previous.map_or(REOPEN_RETRIES, |retry| retry.remaining - 1);
+    fn schedule(
+        previous: Option<Self>,
+        generation: u64,
+        target: ReopenTarget,
+        now: Instant,
+    ) -> Option<Self> {
+        let remaining = previous
+            .filter(|retry| retry.target == target && retry.generation == generation)
+            .map_or(REOPEN_RETRIES, |retry| retry.remaining - 1);
         (remaining != 0).then_some(Self {
             generation,
+            target,
             remaining,
             due: now + REOPEN_INTERVAL,
         })
     }
 
-    fn delay(self, generation: u64, audio_wanted: bool, now: Instant) -> Option<Duration> {
+    fn delay(
+        self,
+        generation: u64,
+        audio_wanted: bool,
+        tap_input_wanted: bool,
+        now: Instant,
+    ) -> Option<Duration> {
         // A close, or a newer device/capture request, beats the retry. In
         // particular a disconnected call must never take its microphone back.
-        (audio_wanted && generation == self.generation)
+        (audio_wanted
+            && generation == self.generation
+            && (self.target == ReopenTarget::Pair || tap_input_wanted))
             .then(|| self.due.saturating_duration_since(now))
     }
 }
@@ -2701,6 +2724,10 @@ impl AudioShared {
         self.tap_enabled.load(Ordering::Acquire)
     }
 
+    fn tap_input_wanted(&self) -> bool {
+        self.tap_detection_enabled() && !self.capture_wanted()
+    }
+
     /// What the tap detector is seeing.
     pub fn tap_stats(&self) -> crate::audio::tap_stats::AcousticStats {
         self.tap_phone.lock().stats()
@@ -3245,13 +3272,20 @@ impl AudioEngine {
                 while dev_shared.is_running() {
                     let generation = dev_shared.device_generation();
                     let retry_delay = failed_reopen.and_then(|retry| {
-                        retry.delay(generation, dev_shared.audio_wanted(), Instant::now())
+                        retry.delay(
+                            generation,
+                            dev_shared.audio_wanted(),
+                            dev_shared.tap_input_wanted(),
+                            Instant::now(),
+                        )
                     });
                     if retry_delay.is_none() {
                         failed_reopen = None;
                     }
                     let retry_due = retry_delay == Some(Duration::ZERO);
-                    if generation != applied || retry_due {
+                    let pair_retry_due =
+                        retry_due && failed_reopen.is_some_and(|r| r.target == ReopenTarget::Pair);
+                    if generation != applied || pair_retry_due {
                         applied = generation;
 
                         // A rebuild asked for by a dying stream can be asked
@@ -3263,8 +3297,8 @@ impl AudioEngine {
                         // that is already in trouble. Only recoveries wait; a
                         // rider changing the device in a dropdown is answered
                         // immediately, which is the case anyone is watching.
-                        let reopening = retry_due || dev_shared.take_reopen_request();
-                        if reopening && !retry_due {
+                        let reopening = pair_retry_due || dev_shared.take_reopen_request();
+                        if reopening && !pair_retry_due {
                             if let Some(at) = opened_at {
                                 if let Some(left) = REOPEN_INTERVAL.checked_sub(at.elapsed()) {
                                     std::thread::sleep(left);
@@ -3282,15 +3316,30 @@ impl AudioEngine {
                         streams = None;
 
                         if dev_shared.audio_wanted() {
-                            if retry_due {
+                            if pair_retry_due {
                                 tracing::info!("retrying audio reopen after route failure");
                             }
                             match build_streams(&config, &dev_shared) {
                                 Ok(s) => {
                                     tracing::info!("audio streams open");
+                                    // Playback may reopen before iOS gives the
+                                    // phone mic back. Keep the output playing
+                                    // and retry only the missing tap input.
+                                    failed_reopen = if cfg!(target_os = "ios")
+                                        && s.0.is_none()
+                                        && dev_shared.tap_input_wanted()
+                                    {
+                                        FailedReopen::schedule(
+                                            None,
+                                            generation,
+                                            ReopenTarget::TapInput,
+                                            Instant::now(),
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     streams = Some(s);
                                     opened_at = Some(Instant::now());
-                                    failed_reopen = None;
                                     dev_shared.publish_open(Ok(()));
                                 }
                                 Err(e) => {
@@ -3310,6 +3359,7 @@ impl AudioEngine {
                                         failed_reopen = FailedReopen::schedule(
                                             failed_reopen,
                                             generation,
+                                            ReopenTarget::Pair,
                                             Instant::now(),
                                         );
                                     }
@@ -3320,6 +3370,43 @@ impl AudioEngine {
                             opened_at = None;
                             failed_reopen = None;
                             dev_shared.discard_in_flight();
+                        }
+                    } else if retry_due {
+                        if !dev_shared.audio_wanted()
+                            || !dev_shared.tap_input_wanted()
+                            || dev_shared.device_generation() != generation
+                        {
+                            failed_reopen = None;
+                        } else if let Some((input @ None, _output)) = streams.as_mut() {
+                            // Do not change the AVAudioSession category or
+                            // replace the output. iOS listening already asks
+                            // for the phone's input and excludes hands-free.
+                            // If a non-phone route is still reported, wait
+                            // without trying to open it.
+                            if dev_shared.phone_mic() {
+                                match start_tap_input(&config, &dev_shared) {
+                                    Ok(stream) => {
+                                        *input = Some(stream);
+                                        opened_at = Some(Instant::now());
+                                        tracing::info!(
+                                            "tap input restored without reopening playback"
+                                        );
+                                    }
+                                    Err(e) => tracing::info!("tap input not ready: {e}"),
+                                }
+                            }
+                            failed_reopen = if input.is_none() {
+                                FailedReopen::schedule(
+                                    failed_reopen,
+                                    generation,
+                                    ReopenTarget::TapInput,
+                                    Instant::now(),
+                                )
+                            } else {
+                                None
+                            };
+                        } else {
+                            failed_reopen = None;
                         }
                     }
 
@@ -3339,11 +3426,9 @@ impl AudioEngine {
                     // without one means the stream is gone, not that the rider
                     // is quiet.
                     //
-                    // **Only while there is a capture stream to be watching.**
-                    // In the listening state the callbacks are not merely quiet,
-                    // there are none — so this would find no ticks every second
-                    // and rebuild the pair for ever, which is the loop that
-                    // would have made the whole feature look like a device fault.
+                    // Watch an existing input stream, including the phone's
+                    // tap input while listening. An output-only reopen has
+                    // no input callbacks to time; it is handled above.
                     let capturing = streams
                         .as_ref()
                         .map(|(input, _)| input.is_some())
@@ -3376,7 +3461,14 @@ impl AudioEngine {
                         IDLE_WAKE
                     };
                     let wait = failed_reopen
-                        .and_then(|retry| retry.delay(applied, audio_wanted, Instant::now()))
+                        .and_then(|retry| {
+                            retry.delay(
+                                applied,
+                                audio_wanted,
+                                dev_shared.tap_input_wanted(),
+                                Instant::now(),
+                            )
+                        })
                         .unwrap_or(idle);
                     dev_shared.await_device_change(applied, wait);
                 }
@@ -3611,6 +3703,14 @@ fn build_input_stream(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result
             None,
         )
         .map_err(|e| CoreError::Audio(format!("building input stream: {e}")))
+}
+
+fn start_tap_input(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result<cpal::Stream> {
+    let stream = build_input_stream(config, shared)?;
+    stream
+        .play()
+        .map_err(|e| CoreError::Audio(format!("starting tap input: {e}")))?;
+    Ok(stream)
 }
 
 fn build_streams(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result<Streams> {
@@ -6520,14 +6620,20 @@ mod tests {
     #[test]
     fn a_failed_reopen_waits_for_the_route_and_stops_retrying() {
         let now = Instant::now();
-        let mut pending = FailedReopen::schedule(None, 7, now);
+        let mut pending = FailedReopen::schedule(None, 7, ReopenTarget::Pair, now);
         for i in 0..REOPEN_RETRIES {
             let retry = pending.expect("a refused reopen left nothing to recover the streams");
             let failed_at = now + REOPEN_INTERVAL * u32::from(i);
-            assert_eq!(retry.delay(7, true, failed_at), Some(REOPEN_INTERVAL));
+            assert_eq!(
+                retry.delay(7, true, false, failed_at),
+                Some(REOPEN_INTERVAL)
+            );
             let next_attempt = failed_at + REOPEN_INTERVAL;
-            assert_eq!(retry.delay(7, true, next_attempt), Some(Duration::ZERO));
-            pending = FailedReopen::schedule(pending, 7, next_attempt);
+            assert_eq!(
+                retry.delay(7, true, false, next_attempt),
+                Some(Duration::ZERO)
+            );
+            pending = FailedReopen::schedule(pending, 7, ReopenTarget::Pair, next_attempt);
         }
         assert!(
             pending.is_none(),
@@ -6541,16 +6647,40 @@ mod tests {
         shared.set_audio_wanted(true);
         let gen = shared.device_generation();
         let now = Instant::now();
-        let retry = FailedReopen::schedule(None, gen, now).unwrap();
-        assert_eq!(retry.delay(gen, false, now), None);
+        let retry = FailedReopen::schedule(None, gen, ReopenTarget::Pair, now).unwrap();
+        assert_eq!(retry.delay(gen, false, false, now), None);
 
         shared.set_audio_wanted(false);
         shared.set_audio_wanted(true);
         assert_eq!(
-            retry.delay(shared.device_generation(), shared.audio_wanted(), now),
+            retry.delay(
+                shared.device_generation(),
+                shared.audio_wanted(),
+                false,
+                now,
+            ),
             None,
             "an old retry leaked into a different call"
         );
+    }
+
+    #[test]
+    fn output_only_recovery_can_retry_tap_input_without_retrying_the_pair() {
+        let now = Instant::now();
+        let pair = FailedReopen::schedule(None, 7, ReopenTarget::Pair, now).unwrap();
+        let last_pair = FailedReopen {
+            remaining: 1,
+            ..pair
+        };
+        let tap = FailedReopen::schedule(Some(last_pair), 7, ReopenTarget::TapInput, now).unwrap();
+        assert!(tap.target == ReopenTarget::TapInput);
+        assert_eq!(tap.remaining, REOPEN_RETRIES);
+
+        let due = now + REOPEN_INTERVAL;
+        assert_eq!(tap.delay(7, true, true, due), Some(Duration::ZERO));
+        assert_eq!(tap.delay(7, true, false, due), None, "taps were disarmed");
+        assert_eq!(tap.delay(7, false, true, due), None, "audio was released");
+        assert_eq!(tap.delay(8, true, true, due), None, "capture mode changed");
     }
 
     #[test]

@@ -745,6 +745,9 @@ pub struct AudioShared {
     /// iOS has yielded the audio session to another system activity. Keep
     /// the call's intent, but do not attempt to open hardware until it ends.
     platform_interrupted: AtomicBool,
+    /// Odd while an interruption has made playout unavailable. The value also
+    /// invalidates a frame the mixer decoded concurrently with that boundary.
+    interruption_playout_epoch: AtomicU64,
 
     /// Bumped by every capture callback, watched by the device thread.
     ///
@@ -1564,6 +1567,7 @@ impl AudioShared {
             capture_wanted: AtomicBool::new(true),
             reopen_pending: AtomicBool::new(false),
             platform_interrupted: AtomicBool::new(false),
+            interruption_playout_epoch: AtomicU64::new(0),
             capture_ticks: AtomicU64::new(0),
             playing_speakers: AtomicU32::new(0),
             jitter_target_frames: AtomicUsize::new(DEFAULT_TARGET_FRAMES),
@@ -2617,7 +2621,8 @@ impl AudioShared {
     /// `slot` identifies which server the packet came from, so that concurrent
     /// sessions cannot collide on session id.
     pub fn push_incoming(&self, slot: u16, packet: &VoicePacket) {
-        if self.deafened.load(Ordering::Relaxed) {
+        let epoch = self.interruption_playout_epoch.load(Ordering::Acquire);
+        if self.deafened.load(Ordering::Relaxed) || epoch & 1 != 0 {
             return;
         }
         let Some(session) = packet.session else {
@@ -2625,6 +2630,9 @@ impl AudioShared {
         };
         let key = stream_key(slot, session);
         let mut speakers = self.speakers.lock();
+        if self.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let buf = match speakers.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => match SpeakerBuffer::new() {
@@ -2892,10 +2900,38 @@ impl AudioShared {
         {
             return;
         }
+        if interrupted {
+            let epoch = self.interruption_playout_epoch.load(Ordering::Relaxed);
+            if epoch & 1 == 0 {
+                self.interruption_playout_epoch
+                    .fetch_add(1, Ordering::Release);
+            }
+            // Both the jitter buffers and already mixed PCM are now stale.
+            // Do not feed either from the wire until playback actually opens.
+            self.discard_in_flight();
+            self.reverb.lock().reset();
+        }
         self.reopen_pending
             .store(!interrupted && self.audio_wanted(), Ordering::Release);
         self.device_generation.fetch_add(1, Ordering::Release);
         self.device_changed.notify_all();
+    }
+
+    fn finish_interrupted_playout(&self, generation: u64) {
+        // Most successful opens are not coming back from an interruption.
+        if self.interruption_playout_epoch.load(Ordering::Relaxed) & 1 == 0 {
+            return;
+        }
+        let _guard = self.device_wake.lock();
+        if self.audio_wanted()
+            && !self.platform_interrupted()
+            && self.device_generation() == generation
+            && self.interruption_playout_epoch.load(Ordering::Relaxed) & 1 != 0
+        {
+            self.interruption_playout_epoch
+                .fetch_add(1, Ordering::Release);
+            tracing::info!("interruption playback resumed with fresh audio");
+        }
     }
 
     /// Whether this pass of the device thread is a recovery, clearing the flag.
@@ -2977,8 +3013,15 @@ pub fn stream_key(slot: u16, session: u32) -> u64 {
 /// Split out so it can be tested without any audio hardware.
 pub fn mix_speakers(shared: &AudioShared, scratch: &mut Vec<f32>, mixed: &mut Vec<f32>) {
     mixed.clear();
+    let epoch = shared.interruption_playout_epoch.load(Ordering::Acquire);
+    if epoch & 1 != 0 {
+        return;
+    }
 
     let mut speakers = shared.speakers.lock();
+    if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let mut active = 0usize;
 
     let normalise = shared.normalise_levels_enabled();
@@ -3057,11 +3100,18 @@ pub fn mix_speakers(shared: &AudioShared, scratch: &mut Vec<f32>, mixed: &mut Ve
     // Applied to the mixed voices and nothing else: cues and the loopback
     // monitor join further downstream, and neither wants a room around it.
     if shared.reverb_enabled() {
-        shared.reverb.lock().process(mixed);
+        let mut reverb = shared.reverb.lock();
+        if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+            mixed.clear();
+            return;
+        }
+        reverb.process(mixed);
     }
 
     let mut q = shared.playback_queue.lock();
-    if q.len() + mixed.len() <= MAX_QUEUED_OUTPUT_SAMPLES {
+    if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+        mixed.clear();
+    } else if q.len() + mixed.len() <= MAX_QUEUED_OUTPUT_SAMPLES {
         q.extend(mixed.iter().copied());
     }
 }
@@ -3389,6 +3439,7 @@ impl AudioEngine {
                                     };
                                     streams = Some(s);
                                     opened_at = Some(Instant::now());
+                                    dev_shared.finish_interrupted_playout(generation);
                                     dev_shared.publish_open(Ok(()));
                                 }
                                 Err(e) => {
@@ -6766,6 +6817,59 @@ mod tests {
         shared.set_platform_audio_interrupted(false);
         assert!(!shared.audio_wanted());
         assert!(!shared.take_reopen_request());
+    }
+
+    #[test]
+    fn interrupted_playback_drops_queued_and_incoming_voice_but_accepts_live_voice_after() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        let frames = encoded_frames(DEFAULT_TARGET_FRAMES + 2);
+        let (mut scratch, mut mixed) = (Vec::new(), Vec::new());
+
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, i as u64, frame.clone(), false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(!shared.playback_queue.lock().is_empty());
+        assert!(!shared.speakers.lock().is_empty());
+
+        shared.set_platform_audio_interrupted(true);
+        assert!(
+            shared.playback_queue.lock().is_empty(),
+            "already mixed audio waited for the headset to return"
+        );
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "not-yet-mixed voice waited for the headset to return"
+        );
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 100 + i as u64, frame.clone(), false));
+        }
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "voice received while Siri held audio was queued"
+        );
+
+        shared.set_platform_audio_interrupted(false);
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 150 + i as u64, frame.clone(), false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(shared.playback_queue.lock().is_empty());
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "voice arrived after Siri but before the output stream reopened"
+        );
+        shared.finish_interrupted_playout(shared.device_generation());
+
+        for (i, frame) in frames.into_iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 200 + i as u64, frame, false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(
+            !shared.playback_queue.lock().is_empty(),
+            "new voice could not start after Siri"
+        );
     }
 
     #[test]

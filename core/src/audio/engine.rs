@@ -345,6 +345,35 @@ const REVERB_WET: f32 = 0.16;
 /// dead. See where it is used for why there is a floor at all.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Try long enough for an iOS hands-free route to settle, not for the lifetime
+/// of a call whose device really is gone.
+const REOPEN_RETRIES: u8 = 5;
+
+#[derive(Clone, Copy)]
+struct FailedReopen {
+    generation: u64,
+    remaining: u8,
+    due: Instant,
+}
+
+impl FailedReopen {
+    fn schedule(previous: Option<Self>, generation: u64, now: Instant) -> Option<Self> {
+        let remaining = previous.map_or(REOPEN_RETRIES, |retry| retry.remaining - 1);
+        (remaining != 0).then_some(Self {
+            generation,
+            remaining,
+            due: now + REOPEN_INTERVAL,
+        })
+    }
+
+    fn delay(self, generation: u64, audio_wanted: bool, now: Instant) -> Option<Duration> {
+        // A close, or a newer device/capture request, beats the retry. In
+        // particular a disconnected call must never take its microphone back.
+        (audio_wanted && generation == self.generation)
+            .then(|| self.due.saturating_duration_since(now))
+    }
+}
+
 /// How long the capture stream may go without delivering a buffer before it is
 /// treated as dead.
 ///
@@ -3209,12 +3238,20 @@ impl AudioEngine {
                 // to run so that a request arriving before the thread was
                 // scheduled is not slept through.
                 let mut applied = u64::MAX;
-                let mut opened_at: Option<std::time::Instant> = None;
+                let mut opened_at: Option<Instant> = None;
                 let mut last_ticks = 0u64;
+                let mut failed_reopen: Option<FailedReopen> = None;
 
                 while dev_shared.is_running() {
                     let generation = dev_shared.device_generation();
-                    if generation != applied {
+                    let retry_delay = failed_reopen.and_then(|retry| {
+                        retry.delay(generation, dev_shared.audio_wanted(), Instant::now())
+                    });
+                    if retry_delay.is_none() {
+                        failed_reopen = None;
+                    }
+                    let retry_due = retry_delay == Some(Duration::ZERO);
+                    if generation != applied || retry_due {
                         applied = generation;
 
                         // A rebuild asked for by a dying stream can be asked
@@ -3226,7 +3263,8 @@ impl AudioEngine {
                         // that is already in trouble. Only recoveries wait; a
                         // rider changing the device in a dropdown is answered
                         // immediately, which is the case anyone is watching.
-                        if dev_shared.take_reopen_request() {
+                        let reopening = retry_due || dev_shared.take_reopen_request();
+                        if reopening && !retry_due {
                             if let Some(at) = opened_at {
                                 if let Some(left) = REOPEN_INTERVAL.checked_sub(at.elapsed()) {
                                     std::thread::sleep(left);
@@ -3244,11 +3282,15 @@ impl AudioEngine {
                         streams = None;
 
                         if dev_shared.audio_wanted() {
+                            if retry_due {
+                                tracing::info!("retrying audio reopen after route failure");
+                            }
                             match build_streams(&config, &dev_shared) {
                                 Ok(s) => {
                                     tracing::info!("audio streams open");
                                     streams = Some(s);
-                                    opened_at = Some(std::time::Instant::now());
+                                    opened_at = Some(Instant::now());
+                                    failed_reopen = None;
                                     dev_shared.publish_open(Ok(()));
                                 }
                                 Err(e) => {
@@ -3257,11 +3299,26 @@ impl AudioEngine {
                                     // choose another instead of restarting.
                                     tracing::error!("audio device refused to open: {e}");
                                     dev_shared.publish_open(Err(e.to_string()));
+                                    // On iOS an interruption can end before
+                                    // the HFP route has any input channels.
+                                    // The failed reopen leaves *no* stream to
+                                    // report the next change, and the capture
+                                    // watchdog needs an existing stream.
+                                    // Retry recovery only: a deliberate open
+                                    // still reports its failure immediately.
+                                    if cfg!(target_os = "ios") && reopening {
+                                        failed_reopen = FailedReopen::schedule(
+                                            failed_reopen,
+                                            generation,
+                                            Instant::now(),
+                                        );
+                                    }
                                 }
                             }
                         } else {
                             tracing::info!("audio streams closed");
                             opened_at = None;
+                            failed_reopen = None;
                             dev_shared.discard_in_flight();
                         }
                     }
@@ -3312,12 +3369,16 @@ impl AudioEngine {
                     // devices shut there is nothing to watch, so it goes back
                     // to sleeping properly rather than waking every second for
                     // the life of an app that is not in a call.
-                    let idle = if dev_shared.audio_wanted() {
+                    let audio_wanted = dev_shared.audio_wanted();
+                    let idle = if audio_wanted {
                         CAPTURE_WATCHDOG
                     } else {
                         IDLE_WAKE
                     };
-                    dev_shared.await_device_change(applied, idle);
+                    let wait = failed_reopen
+                        .and_then(|retry| retry.delay(applied, audio_wanted, Instant::now()))
+                        .unwrap_or(idle);
+                    dev_shared.await_device_change(applied, wait);
                 }
                 tracing::info!("audio thread stopping, closing its streams");
                 drop(streams);
@@ -6454,6 +6515,42 @@ mod tests {
         // wait out the recovery pause before its microphone opened.
         shared.set_audio_wanted(false);
         assert!(!shared.take_reopen_request());
+    }
+
+    #[test]
+    fn a_failed_reopen_waits_for_the_route_and_stops_retrying() {
+        let now = Instant::now();
+        let mut pending = FailedReopen::schedule(None, 7, now);
+        for i in 0..REOPEN_RETRIES {
+            let retry = pending.expect("a refused reopen left nothing to recover the streams");
+            let failed_at = now + REOPEN_INTERVAL * u32::from(i);
+            assert_eq!(retry.delay(7, true, failed_at), Some(REOPEN_INTERVAL));
+            let next_attempt = failed_at + REOPEN_INTERVAL;
+            assert_eq!(retry.delay(7, true, next_attempt), Some(Duration::ZERO));
+            pending = FailedReopen::schedule(pending, 7, next_attempt);
+        }
+        assert!(
+            pending.is_none(),
+            "a device that never came back retried forever"
+        );
+    }
+
+    #[test]
+    fn a_failed_reopen_cannot_outlive_the_request_that_owned_it() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        let gen = shared.device_generation();
+        let now = Instant::now();
+        let retry = FailedReopen::schedule(None, gen, now).unwrap();
+        assert_eq!(retry.delay(gen, false, now), None);
+
+        shared.set_audio_wanted(false);
+        shared.set_audio_wanted(true);
+        assert_eq!(
+            retry.delay(shared.device_generation(), shared.audio_wanted(), now),
+            None,
+            "an old retry leaked into a different call"
+        );
     }
 
     #[test]

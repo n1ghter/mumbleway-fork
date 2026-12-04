@@ -1158,9 +1158,36 @@ class AppState extends ChangeNotifier {
         return;
       }
       // A call or a Siri request takes the session away and does not give it
-      // back. The platform side reactivates it; the meters need to know the
-      // levels they are showing went stale in the meantime.
-      AudioSessionBridge.instance.onResumed = () {
+      // back. The platform side reactivates it; the engine reopens streams
+      // stopped during the interruption when the session was rebuilt, and the
+      // meters need to know the levels they are showing went stale in the
+      // meantime.
+      AudioSessionBridge.instance.onInterruptionBegan = () {
+        _platformAudioInterrupted = true;
+        try {
+          setPlatformAudioInterrupted(interrupted: true);
+        } catch (_) {}
+      };
+      AudioSessionBridge.instance.shouldResumeInterruptedAudio = () {
+        if (_audioActive && _audioNeeded) return true;
+        if (_audioActive) {
+          _audioRelease?.cancel();
+          _audioRelease = null;
+          _releaseAudioSoon(immediately: true);
+        }
+        return false;
+      };
+      AudioSessionBridge.instance.onResumed = (sessionRebuilt) {
+        if (sessionRebuilt) {
+          try {
+            if (_platformAudioInterrupted) {
+              _platformAudioInterrupted = false;
+              setPlatformAudioInterrupted(interrupted: false);
+            } else {
+              audioSessionRebuilt();
+            }
+          } catch (_) {}
+        }
         for (final rt in runtimes.values) {
           rt.speakerLevels.clear();
         }
@@ -2470,6 +2497,8 @@ class AppState extends ChangeNotifier {
     scheduleMicrotask(() => unawaited(_reconcileCapture()));
   }
 
+  bool _platformAudioInterrupted = false;
+
   Future<String?> _acquireAudio() async {
     _audioRelease?.cancel();
     _audioRelease = null;
@@ -2575,6 +2604,12 @@ class AppState extends ChangeNotifier {
     _capturing = !onDemand;
 
     try {
+      // A successful explicit activation may follow an interruption that
+      // ended with no call left to resume. Clear the held engine before open.
+      if (_platformAudioInterrupted) {
+        _platformAudioInterrupted = false;
+        setPlatformAudioInterrupted(interrupted: false);
+      }
       await startAudio(capture: _capturing);
     } catch (e) {
       // Never leave the session live with no engine behind it: that is the
@@ -2602,9 +2637,9 @@ class AppState extends ChangeNotifier {
   }
 
   /// Closes the devices once nothing has wanted them for a while.
-  void _releaseAudioSoon() {
+  void _releaseAudioSoon({bool immediately = false}) {
     if (!_audioActive || _audioRelease != null) return;
-    _audioRelease = Timer(_audioIdleGrace, () async {
+    _audioRelease = Timer(immediately ? Duration.zero : _audioIdleGrace, () async {
       _audioRelease = null;
       // Re-checked rather than assumed: ten seconds is long enough for a
       // reconnect to land, and closing the devices under a live call would be

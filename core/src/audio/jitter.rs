@@ -125,6 +125,8 @@ pub struct SpeakerBuffer {
     decoder: VoiceDecoder,
     /// Pending Opus packets keyed by sequence number.
     pending: BTreeMap<u64, Vec<u8>>,
+    /// Oldest sequence seen in this utterance, retained after playback starts.
+    burst_first_seq: Option<u64>,
     /// Sequence we expect to play next.
     next_seq: Option<u64>,
     target: usize,
@@ -229,6 +231,7 @@ impl SpeakerBuffer {
         Ok(Self {
             decoder: VoiceDecoder::new()?,
             pending: BTreeMap::new(),
+            burst_first_seq: None,
             next_seq: None,
             target: DEFAULT_TARGET_FRAMES,
             base_target: DEFAULT_TARGET_FRAMES,
@@ -331,6 +334,7 @@ impl SpeakerBuffer {
 
     fn restart_utterance(&mut self, terminator: bool, sequence: u64) {
         self.pending.clear();
+        self.burst_first_seq = Some(sequence);
         self.next_seq = None;
         self.finished = terminator;
         self.terminator_seq = if terminator { Some(sequence) } else { None };
@@ -361,7 +365,10 @@ impl SpeakerBuffer {
         // previous burst's terminated tail is still queued. Its sequence 0 is
         // then behind the play head, but it is a new burst, not a late packet:
         // hold it, and what follows it, until the tail has played out.
-        if self.terminator_seq.is_some() && !self.drained_after_terminator {
+        if let Some(end) = self
+            .terminator_seq
+            .filter(|_| !self.drained_after_terminator)
+        {
             // Before anything has played there is no play head yet; a zero at
             // or below the oldest held packet is then the new burst too,
             // rather than a replacement for the old burst's own sequence 0.
@@ -369,7 +376,33 @@ impl SpeakerBuffer {
                 Some(n) => sequence < n,
                 None => self.pending.keys().next().is_some_and(|&f| sequence <= f),
             };
-            if !self.next_burst.is_empty() || (behind && sequence == 0) {
+            let rekey = behind && sequence == 0;
+            if !rekey && !self.next_burst.is_empty() {
+                let newest_next = self
+                    .next_burst
+                    .iter()
+                    .map(|(seq, _, _)| *seq)
+                    .max()
+                    .unwrap_or(0);
+                let old_range =
+                    sequence <= end && self.burst_first_seq.is_some_and(|first| sequence >= first);
+                // There is no burst ID. Prefer the queued burst when the
+                // counters overlap; route a late tail back only when it is
+                // in the old range and well ahead of the queued play order.
+                if old_range && sequence > newest_next.saturating_add(2 * self.step()) {
+                    if self.next_seq.is_none_or(|next| sequence >= next)
+                        && !self.pending.contains_key(&sequence)
+                    {
+                        self.queue_current_packet(sequence, opus);
+                    } else {
+                        // Never replay an old duplicate or decoded slot
+                        // after resetting the sequence counter.
+                        self.late_packets += 1;
+                    }
+                    return;
+                }
+            }
+            if rekey || !self.next_burst.is_empty() {
                 if self.next_burst.len() < self.max_buffered_frames() {
                     self.next_burst.push((sequence, opus, terminator));
                 }
@@ -426,7 +459,15 @@ impl SpeakerBuffer {
         } else if terminator {
             self.mark_terminator(sequence);
         }
+        self.queue_current_packet(sequence, opus);
+    }
+
+    fn queue_current_packet(&mut self, sequence: u64, opus: Vec<u8>) {
         self.stalled_rounds = 0;
+        self.burst_first_seq = Some(
+            self.burst_first_seq
+                .map_or(sequence, |first| first.min(sequence)),
+        );
         self.pending.insert(sequence, opus);
 
         // Past the ceiling, give up the *oldest* audio rather than all of it.
@@ -793,6 +834,7 @@ impl SpeakerBuffer {
 
     pub fn reset(&mut self) {
         self.pending.clear();
+        self.burst_first_seq = None;
         self.next_burst.clear();
         self.pcm_out.clear();
         self.next_seq = None;
@@ -891,6 +933,33 @@ mod tests {
             b.pop(&mut out);
         }
         assert_eq!(b.decoded_total, 12, "a frame of either burst was lost");
+        assert!(b.is_finished());
+    }
+
+    #[test]
+    fn a_delayed_tail_frame_still_plays_in_its_original_burst() {
+        let packets = frames(5);
+        let mut b = SpeakerBuffer::new().unwrap();
+        let mut out = Vec::new();
+        b.push(100, packets[0].clone(), false);
+        b.push(104, packets[2].clone(), true);
+        assert!(b.pop(&mut out).is_some());
+
+        // The new utterance re-keys from zero. Sequence 102 arrived after it
+        // but is still in time for the previous utterance's unplayed slot.
+        b.push(0, packets[3].clone(), false);
+        b.push(102, packets[1].clone(), false);
+        assert!(b.pop(&mut out).is_some());
+        assert_eq!(b.play_slot(), Some(102));
+        assert_eq!(b.frame_counts(), (0, 2), "the old slot was concealed");
+
+        // A duplicate from the already played old slot must not be queued
+        // for the new utterance.
+        b.push(102, packets[1].clone(), false);
+        assert_eq!(b.late_packets(), 1);
+        b.push(2, packets[4].clone(), true);
+        drain(&mut b, 8);
+        assert_eq!(b.frame_counts(), (0, 5));
         assert!(b.is_finished());
     }
 

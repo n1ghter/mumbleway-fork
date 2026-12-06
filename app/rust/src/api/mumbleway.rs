@@ -3160,7 +3160,6 @@ pub fn diagnostic_recording_state() -> UiRecordingState {
     }
 }
 
-
 /// Switches tap detection on or off, and sets how many taps the gesture takes.
 ///
 /// Separate from the recording, deliberately: the motion track is written
@@ -3565,6 +3564,14 @@ pub fn note_session_event(message: String) -> anyhow::Result<()> {
 #[frb(sync)]
 pub fn audio_session_rebuilt() -> anyhow::Result<()> {
     app()?.shared.request_reopen();
+    Ok(())
+}
+
+/// iOS has yielded its audio session. Keep the requested capture mode but
+/// hold off on device recovery until the session is available again.
+#[frb(sync)]
+pub fn set_platform_audio_interrupted(interrupted: bool) -> anyhow::Result<()> {
+    app()?.shared.set_platform_audio_interrupted(interrupted);
     Ok(())
 }
 

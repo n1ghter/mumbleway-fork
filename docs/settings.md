@@ -438,10 +438,12 @@ Most of a ride is listening, so most of a ride pays that for nothing.
 With this on, the app gives the profile back while you are only listening, so
 music plays at full quality, and takes it again when you tap the phone three
 times — through a pocket, or a bag on your thigh. It hands the microphone back
-by itself after a stretch in which you have not spoken.
+after you have been quiet for the configured time and are not holding
+transmit. You can still hear the others: incoming audio does not restart
+the countdown.
 
 **It needs a headset to do anything, and it will wait for one.** The whole
-point is giving a headset’s hands-free profile back while nobody is talking;
+point is giving a headset’s hands-free profile back while you only listen;
 with nothing connected there is no profile to give back, so the microphone
 stays open, nothing listens for taps, and an amber notice in the panel says
 so. Turn a headset on — or turn one that has dropped off and on again — and it

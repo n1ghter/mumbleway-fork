@@ -206,6 +206,21 @@ final class AudioSession {
   /// which is the version that cannot quietly leave a headset on HFP. The cost
   /// is a brief gap in output, which is the thing this feature already accepts.
   private func stopCapture(_ result: @escaping FlutterResult) {
+    if interruption.blocksReconfiguration {
+      // A Pocket timeout can expire while Siri is still listening. Remember
+      // the new profile without making an AVAudioSession call to apply it.
+      capturing = false
+      let session = AVAudioSession.sharedInstance()
+      result([
+        "ok": true,
+        "inputChannels": 0,
+        "sampleRate": session.sampleRate,
+        "route": Self.routeCode(),
+        "headset": Self.headsetPresent(),
+        "sessionRebuilt": false,
+      ])
+      return
+    }
     do {
       let session = AVAudioSession.sharedInstance()
       // **Only when there is a profile to hand back.** See
@@ -256,6 +271,10 @@ final class AudioSession {
   }
 
   private func captureResult(_ result: @escaping FlutterResult) {
+    guard !interruption.blocksReconfiguration else {
+      result(["ok": false, "inputChannels": 0, "sampleRate": 0.0])
+      return
+    }
     do {
       try activateCapturing()
       let session = AVAudioSession.sharedInstance()
@@ -335,6 +354,7 @@ final class AudioSession {
   /// Whether a call is in progress, so that an interruption ending knows
   /// whether the session is meant to come back at all.
   private var wantedActive = false
+  private var interruption = CaptureReconciler.Interruption()
 
   /// Hands-free Bluetooth input, under whichever name the SDK in use calls it.
   ///
@@ -634,6 +654,7 @@ final class AudioSession {
   /// helmet unit as the output while recording from the phone lying in a
   /// pocket — which sounds exactly like a headset with a broken microphone.
   private func preferHandsFreeInput() {
+    guard !interruption.blocksReconfiguration else { return }
     let session = AVAudioSession.sharedInstance()
     guard
       let bluetooth = session.availableInputs?.first(where: {
@@ -692,7 +713,6 @@ final class AudioSession {
   /// So when the route changes and there is a call in progress, ask again for
   /// the microphone rather than trusting what is left.
   @objc private func routeChanged(_ note: Notification) {
-    guard wantedActive else { return }
     let reasonValue =
       note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
       ?? AVAudioSession.RouteChangeReason.unknown.rawValue
@@ -706,7 +726,7 @@ final class AudioSession {
       // platform thread. Off it, the failure is not a crash at the call site
       // but corruption that surfaces later somewhere unrelated.
       DispatchQueue.main.async { [weak self] in
-        guard let self, self.wantedActive else { return }
+        guard let self, self.wantedActive, !self.interruption.blocksReconfiguration else { return }
         let session = AVAudioSession.sharedInstance()
         // **Only chase the input back when we are supposed to have one.** In
         // the listening state there is no input by design, and re-activating a
@@ -817,29 +837,65 @@ final class AudioSession {
       let type = AVAudioSession.InterruptionType(rawValue: raw)
     else { return }
 
-    switch type {
-    case .began:
-      // Nothing to do: the system has already taken the session away.
-      break
-    case .ended:
-      // Only if there was a conversation to come back to. The session is no
-      // longer live for the whole life of the app, so an interruption ending
-      // while nothing is connected must leave it down rather than quietly
-      // taking the microphone back — which is the state this app spent its
-      // first year in.
-      guard wantedActive else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      switch type {
+      case .began:
+        // A route change and the missing-input watchdog can both ask for a
+        // rebuild while Siri is listening. Give neither a microphone until
+        // iOS reports the end. The call's desired profile remains separate.
+        self.interruption.begin()
+        self.channel.invokeMethod("interruptionBegan", arguments: nil)
+        self.channel.invokeMethod(
+          "sessionEvent", arguments: "interruption began; audio recovery held")
+      case .ended:
+        // The native session can outlive the last caller's disconnect by the
+        // idle grace interval. Ask for the live claim, not just wantedActive.
+        let token = self.interruption.requestResume()
+        self.resumeInterruptedAudio(token, retriesLeft: 2)
+      @unknown default:
+        break
+      }
+    }
+  }
 
-      // Reactivating is right even when `shouldResume` is absent. That flag is
-      // about resuming *playback*, and this is a conversation the user is in
-      // the middle of rather than a track they were listening to.
-      //
-      // Whichever configuration was in force, not always the capturing one: a
-      // phone call arriving while the rider was only listening must not hand
-      // the headset back on the hands-free profile.
-      try? (capturing ? activateCapturing() : activateListening())
-      channel.invokeMethod("resumed", arguments: nil)
-    @unknown default:
-      break
+  private func resumeInterruptedAudio(_ token: UInt64, retriesLeft: Int) {
+    guard interruption.isCurrent(token) else { return }
+    channel.invokeMethod("shouldResumeInterruptedAudio", arguments: nil) { [weak self] answer in
+      guard let self else { return }
+      switch self.interruption.finishResume(
+        token, wantedActive: self.wantedActive, appWantsAudio: answer as? Bool == true
+      ) {
+      case .stale: return
+      case .inactive:
+        // A later route change cannot activate a defunct session during the
+        // interval before Dart gives the devices back.
+        self.wantedActive = false
+        return
+      case .activate: break
+      }
+
+      do {
+        try (self.capturing ? self.activateCapturing() : self.activateListening())
+        self.channel.invokeMethod(
+          "sessionEvent", arguments: "interruption ended; resumed capturing \(self.capturing)")
+        self.channel.invokeMethod("resumed", arguments: ["sessionRebuilt": true])
+      } catch {
+        if retriesLeft > 0 {
+          // iOS can announce the end before activation is accepted. Retry
+          // only after that announcement, with current intent and a token
+          // that another `.began` immediately invalidates.
+          let retry = self.interruption.requestResume()
+          DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            self?.resumeInterruptedAudio(retry, retriesLeft: retriesLeft - 1)
+          }
+          return
+        }
+        self.channel.invokeMethod(
+          "sessionEvent", arguments: "interruption ended; reactivation failed")
+        NSLog("MumbleWay: could not reactivate after interruption: \(error)")
+        self.channel.invokeMethod("resumed", arguments: ["sessionRebuilt": false])
+      }
     }
   }
 }

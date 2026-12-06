@@ -909,6 +909,24 @@ class LRu extends L {
   String get qrCouldNotRender => 'Не удалось построить код.';
 
   @override
+  String get saveQrImage => 'Сохранить как…';
+
+  @override
+  String get copyInviteLink => 'Скопировать ссылку-приглашение';
+
+  @override
+  String get inviteLinkCopied =>
+      'Ссылка-приглашение скопирована в буфер обмена.';
+
+  @override
+  String qrSavedTo(String path) {
+    return 'Код сохранён: $path';
+  }
+
+  @override
+  String get showInFolder => 'Показать';
+
+  @override
   String joinMeOn(String name) {
     return 'Подключайтесь: $name';
   }
@@ -2399,4 +2417,18 @@ class LRu extends L {
   @override
   String get pocketBlockedByPushToTalk =>
       'Недоступно, пока режим микрофона — «По нажатию»: кнопка не может сработать сразу, если микрофон закрыт до постукивания. Выберите «По голосу» или «Открытый микрофон».';
+
+  @override
+  String get globalHotkey => 'Глобально';
+
+  @override
+  String get globalHotkeyTooltip => 'Работает, даже когда MumbleWay в фоне';
+
+  @override
+  String get globalHotkeyUnavailable =>
+      'В фоне не работает: это сочетание уже занято системой или другим приложением';
+
+  @override
+  String get globalHotkeyRequiresModifier =>
+      'Глобальная клавиша требует модификатор или F-клавишу';
 }

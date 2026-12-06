@@ -15,7 +15,7 @@ pub mod types;
 pub use reconnect::{BackoffPolicy, ReconnectState};
 pub use types::*;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,7 @@ use crate::error::{CoreError, DisconnectReason, Result};
 use crate::net::audio_packet::VoicePacket;
 use crate::net::control::{self, ControlReader, ControlWriter};
 use crate::net::tls::{self, Identity, TrustPolicy};
-use crate::net::voice::{UdpEvent, VoiceSocket};
+use crate::net::voice::{UdpEvent, UdpRetry, VoiceSocket};
 use crate::proto::{mumble, version_v1, version_v2, MessageType};
 
 /// How often we ping the server. Mumble drops clients after 30 s of silence.
@@ -47,6 +47,16 @@ const MIN_PROBE_GAP: Duration = Duration::from_secs(1);
 
 /// Cap on how long the Version/Authenticate/ServerSync exchange may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Shortest interval between answering empty `CryptSetup` nonce requests.
+const NONCE_REPLY_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Clear a user's talking indicator if no voice packet arrives for this long.
+const TALKING_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Most commands held while a handshake is in flight. State setters are
+/// coalesced, so this only bounds one-off actions such as text messages.
+const MAX_PENDING_COMMANDS: usize = 64;
 
 /// Channels connecting a session to the audio engine.
 pub struct AudioBridge {
@@ -115,6 +125,17 @@ struct LiveState {
     /// A decrypt nonce from the server, waiting to be applied to whichever half
     /// of this session is holding the cipher. See the `CryptSetup` arm.
     pending_decrypt_iv: Option<Vec<u8>>,
+    /// A full cipher rekey from `CryptSetup`, waiting to replace the cipher
+    /// held by the live UDP socket once `handle_control` returns.
+    pending_crypt: Option<CryptState>,
+    /// The server asked for our encrypt nonce, because *its* decryption of
+    /// our packets lost step. Answered by whichever half holds the cipher,
+    /// like `pending_decrypt_iv`.
+    nonce_requested: bool,
+    /// When we last answered an empty `CryptSetup` nonce request.
+    last_nonce_reply: Option<Instant>,
+    /// When to open a new UDP socket after the last one failed.
+    udp_retry: UdpRetry,
     /// Which comments and pictures we hold, and which still have to be asked
     /// for. See [`notes`].
     blobs: notes::Blobs,
@@ -133,6 +154,8 @@ struct LiveState {
     /// same reason and in the same message.
     udp_packets: u32,
     tcp_packets: u32,
+    /// Last time a non-terminator voice packet arrived from each session.
+    last_voice_at: HashMap<u32, Instant>,
     /// The last suppression state reported upward, so the announcement is
     /// made on a change rather than on every roster update.
     suppress_announced: Option<bool>,
@@ -193,6 +216,10 @@ impl LiveState {
             perms: HashMap::new(),
             rights_sent: None,
             pending_decrypt_iv: None,
+            pending_crypt: None,
+            nonce_requested: false,
+            last_nonce_reply: None,
+            udp_retry: UdpRetry::default(),
             blobs: notes::Blobs::default(),
             listening: Vec::new(),
             context_actions: context_actions::ContextActions::default(),
@@ -201,6 +228,7 @@ impl LiveState {
             udp_ping: pings::PingStats::default(),
             udp_packets: 0,
             tcp_packets: 0,
+            last_voice_at: HashMap::new(),
             recording_allowed: None,
             reread_acl: None,
             reread_bans: false,
@@ -326,17 +354,57 @@ impl LiveState {
         v.sort_by_key(|u| u.name.to_lowercase());
         v
     }
+
+    /// Clears `talking` on any user whose last voice packet arrived at least
+    /// [`TALKING_TIMEOUT`] ago, returning `true` if any user changed.
+    fn expire_stale_talkers(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for u in self.users.values_mut() {
+            if u.talking
+                && self
+                    .last_voice_at
+                    .get(&u.session)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= TALKING_TIMEOUT)
+            {
+                u.talking = false;
+                self.last_voice_at.remove(&u.session);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
-/// Drives one server connection, reconnecting as needed, until told to shut down.
-pub struct Session {
+struct ConnectedAttempt {
+    reader: ControlReader,
+    writer: ControlWriter,
+    udp: Option<VoiceSocket>,
+    /// Keep the resolved peer even if the first socket could not be opened.
+    voice_peer: Option<std::net::SocketAddr>,
+    state: LiveState,
+}
+
+enum AttemptOutcome {
+    Ended(DisconnectReason),
+    Connected(Box<ConnectedAttempt>),
+}
+
+/// Session state that runs independently of the command receiver so
+/// `Session::run` can race connection attempts against `Disconnect`/`Shutdown`.
+struct SessionInner {
     config: SessionConfig,
     events: mpsc::Sender<SessionEvent>,
-    commands: mpsc::Receiver<SessionCommand>,
     audio: AudioBridge,
     reconnect: ReconnectState,
     /// Set when the user accepts a changed certificate.
     accept_cert_once: bool,
+}
+
+/// Drives one server connection, reconnecting as needed, until told to shut down.
+pub struct Session {
+    inner: SessionInner,
+    commands: mpsc::Receiver<SessionCommand>,
+    pending_commands: VecDeque<SessionCommand>,
 }
 
 impl Session {
@@ -348,15 +416,187 @@ impl Session {
     ) -> Self {
         let backoff = config.backoff.clone();
         Self {
-            config,
-            events,
+            inner: SessionInner {
+                config,
+                events,
+                audio,
+                reconnect: ReconnectState::new(backoff),
+                accept_cert_once: false,
+            },
             commands,
-            audio,
-            reconnect: ReconnectState::new(backoff),
-            accept_cert_once: false,
+            pending_commands: VecDeque::new(),
         }
     }
 
+    /// Main loop: connect, run, decide whether to retry, repeat.
+    pub async fn run(mut self) {
+        // A session starts idle and only connects once asked.
+        self.inner.reconnect.stop();
+
+        loop {
+            if self.inner.reconnect.stopped_by_user() {
+                match self.wait_for_connect_command().await {
+                    Some(true) => self.inner.reconnect.arm(),
+                    Some(false) => continue,
+                    None => return, // shutdown
+                }
+            }
+
+            self.inner.set_state(ConnectionState::Connecting).await;
+            // The whole connection story passes through this loop, so logging
+            // it here covers every attempt and every outcome without scattering
+            // lines through the transport. Never the password: this log is
+            // shown in the app and meant to be quoted back to us.
+            tracing::info!(
+                "connecting to {}:{}",
+                self.inner.config.profile.host,
+                self.inner.config.profile.port
+            );
+
+            let outcome = match self.connect_or_abort().await {
+                Some(Ok(AttemptOutcome::Connected(conn))) => {
+                    self.inner
+                        .run_connected(*conn, &mut self.commands, &mut self.pending_commands)
+                        .await
+                }
+                Some(Ok(AttemptOutcome::Ended(reason))) => {
+                    self.pending_commands.clear();
+                    Ok(reason)
+                }
+                Some(Err(e)) => {
+                    self.pending_commands.clear();
+                    Err(e)
+                }
+                None => return, // shutdown
+            };
+
+            let reason = match outcome {
+                Ok(r) => r,
+                Err(e) => SessionInner::classify(e),
+            };
+
+            match self.inner.reconnect.on_disconnect(&reason) {
+                None => {
+                    if matches!(reason, DisconnectReason::UserRequested) {
+                        tracing::info!("disconnected by request");
+                    } else {
+                        tracing::error!("giving up: {reason}");
+                    }
+                    if matches!(reason, DisconnectReason::UserRequested) {
+                        self.inner
+                            .set_state(ConnectionState::Disconnected {
+                                reason: reason.to_string(),
+                            })
+                            .await;
+                    } else {
+                        self.inner
+                            .set_state(ConnectionState::Failed {
+                                reason: reason.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                Some(delay) => {
+                    tracing::warn!(
+                        "lost connection: {reason} — retry {} in {} ms",
+                        self.inner.reconnect.attempt(),
+                        delay.as_millis()
+                    );
+                    self.inner
+                        .set_state(ConnectionState::Reconnecting {
+                            attempt: self.inner.reconnect.attempt(),
+                            retry_in_ms: delay.as_millis() as u64,
+                            reason: reason.to_string(),
+                        })
+                        .await;
+
+                    // Sleep, but stay responsive to Disconnect/Shutdown.
+                    if !self.sleep_interruptibly(delay).await {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `connect_and_handshake` while remaining responsive to `Disconnect`
+    /// and `Shutdown`. Non-disconnect commands are buffered so nothing is dropped.
+    async fn connect_or_abort(&mut self) -> Option<Result<AttemptOutcome>> {
+        let user_disconnect = {
+            let attempt = self.inner.connect_and_handshake();
+            tokio::pin!(attempt);
+            loop {
+                // The attempt is polled first so a busy command channel cannot
+                // starve the handshake; Disconnect and Shutdown still end it
+                // on the next poll.
+                tokio::select! {
+                    biased;
+                    res = &mut attempt => return Some(res),
+                    cmd = self.commands.recv() => match cmd {
+                        Some(SessionCommand::Disconnect) => break true,
+                        Some(SessionCommand::Shutdown) | None => break false,
+                        // This hint is about a live link, not an instruction
+                        // to save and replay during/after a handshake.
+                        Some(SessionCommand::NetworkAvailable) => {}
+                        Some(other) => queue_pending_command(&mut self.pending_commands, other),
+                    },
+                }
+            }
+        };
+        // `attempt` is dropped at the end of the block, releasing `&mut self.inner`.
+        self.inner.reconnect.stop();
+        self.pending_commands.clear();
+        if user_disconnect {
+            Some(Ok(AttemptOutcome::Ended(DisconnectReason::UserRequested)))
+        } else {
+            None
+        }
+    }
+
+    /// Waits for a command while disconnected.
+    /// `Some(true)` -> connect, `Some(false)` -> keep waiting, `None` -> shut down.
+    async fn wait_for_connect_command(&mut self) -> Option<bool> {
+        match self.commands.recv().await {
+            Some(SessionCommand::Connect) => Some(true),
+            Some(SessionCommand::AcceptCertificate) => {
+                self.inner.accept_cert_once = true;
+                Some(true)
+            }
+            Some(SessionCommand::Shutdown) | None => None,
+            Some(_) => Some(false),
+        }
+    }
+
+    /// Sleeps, returning false if we should shut down entirely.
+    async fn sleep_interruptibly(&mut self, delay: Duration) -> bool {
+        let deadline = tokio::time::sleep(delay);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => return true,
+                cmd = self.commands.recv() => match cmd {
+                    Some(SessionCommand::Disconnect) => {
+                        self.inner.reconnect.stop();
+                        self.inner
+                            .set_state(ConnectionState::Disconnected {
+                                reason: "disconnected by user".into(),
+                            })
+                            .await;
+                        return true;
+                    }
+                    Some(SessionCommand::AcceptCertificate) => {
+                        self.inner.accept_cert_once = true;
+                        return true; // retry immediately with the new trust decision
+                    }
+                    Some(SessionCommand::Shutdown) | None => return false,
+                    Some(_) => continue,
+                }
+            }
+        }
+    }
+}
+
+impl SessionInner {
     async fn emit(&self, e: SessionEvent) {
         // A full or closed event channel must never stall the network loop.
         let _ = self.events.try_send(e);
@@ -419,78 +659,6 @@ impl Session {
         self.emit(SessionEvent::State(s)).await;
     }
 
-    /// Main loop: connect, run, decide whether to retry, repeat.
-    pub async fn run(mut self) {
-        // A session starts idle and only connects once asked.
-        self.reconnect.stop();
-
-        loop {
-            if self.reconnect.stopped_by_user() {
-                match self.wait_for_connect_command().await {
-                    Some(true) => self.reconnect.arm(),
-                    Some(false) => continue,
-                    None => return, // shutdown
-                }
-            }
-
-            self.set_state(ConnectionState::Connecting).await;
-            // The whole connection story passes through this loop, so logging
-            // it here covers every attempt and every outcome without scattering
-            // lines through the transport. Never the password: this log is
-            // shown in the app and meant to be quoted back to us.
-            tracing::info!(
-                "connecting to {}:{}",
-                self.config.profile.host,
-                self.config.profile.port
-            );
-
-            let outcome = self.connect_and_run().await;
-            let reason = match outcome {
-                Ok(r) => r,
-                Err(e) => Self::classify(e),
-            };
-
-            match self.reconnect.on_disconnect(&reason) {
-                None => {
-                    if matches!(reason, DisconnectReason::UserRequested) {
-                        tracing::info!("disconnected by request");
-                    } else {
-                        tracing::error!("giving up: {reason}");
-                    }
-                    if matches!(reason, DisconnectReason::UserRequested) {
-                        self.set_state(ConnectionState::Disconnected {
-                            reason: reason.to_string(),
-                        })
-                        .await;
-                    } else {
-                        self.set_state(ConnectionState::Failed {
-                            reason: reason.to_string(),
-                        })
-                        .await;
-                    }
-                }
-                Some(delay) => {
-                    tracing::warn!(
-                        "lost connection: {reason} — retry {} in {} ms",
-                        self.reconnect.attempt(),
-                        delay.as_millis()
-                    );
-                    self.set_state(ConnectionState::Reconnecting {
-                        attempt: self.reconnect.attempt(),
-                        retry_in_ms: delay.as_millis() as u64,
-                        reason: reason.to_string(),
-                    })
-                    .await;
-
-                    // Sleep, but stay responsive to Disconnect/Shutdown.
-                    if !self.sleep_interruptibly(delay).await {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
     /// Maps a transport error onto a disconnect reason.
     fn classify(e: CoreError) -> DisconnectReason {
         match e {
@@ -519,48 +687,8 @@ impl Session {
         }
     }
 
-    /// Waits for a command while disconnected.
-    /// `Some(true)` -> connect, `Some(false)` -> keep waiting, `None` -> shut down.
-    async fn wait_for_connect_command(&mut self) -> Option<bool> {
-        match self.commands.recv().await {
-            Some(SessionCommand::Connect) => Some(true),
-            Some(SessionCommand::AcceptCertificate) => {
-                self.accept_cert_once = true;
-                Some(true)
-            }
-            Some(SessionCommand::Shutdown) | None => None,
-            Some(_) => Some(false),
-        }
-    }
-
-    /// Sleeps, returning false if we should shut down entirely.
-    async fn sleep_interruptibly(&mut self, delay: Duration) -> bool {
-        let deadline = tokio::time::sleep(delay);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => return true,
-                cmd = self.commands.recv() => match cmd {
-                    Some(SessionCommand::Disconnect) => {
-                        self.reconnect.stop();
-                        self.set_state(ConnectionState::Disconnected {
-                            reason: "disconnected by user".into(),
-                        }).await;
-                        return true;
-                    }
-                    Some(SessionCommand::AcceptCertificate) => {
-                        self.accept_cert_once = true;
-                        return true; // retry immediately with the new trust decision
-                    }
-                    Some(SessionCommand::Shutdown) | None => return false,
-                    Some(_) => continue,
-                }
-            }
-        }
-    }
-
-    /// One full connection attempt. Returns why it ended.
-    async fn connect_and_run(&mut self) -> Result<DisconnectReason> {
+    /// Connects and completes the handshake up to `Connected`.
+    async fn connect_and_handshake(&mut self) -> Result<AttemptOutcome> {
         let policy = if self.accept_cert_once {
             TrustPolicy::AcceptAny
         } else {
@@ -651,12 +779,17 @@ impl Session {
                 .handle_control(msg_type, &payload, &mut state, &mut writer)
                 .await?
             {
-                return Ok(reason);
+                return Ok(AttemptOutcome::Ended(reason));
             }
             if state.self_session.is_some() {
                 break;
             }
         }
+
+        // Apply any resync nonce or nonce request received during the handshake
+        // before `state.crypt` moves into `VoiceSocket`.
+        let mut no_udp = None;
+        flush_pending_crypt(&mut state, &mut no_udp, voice_peer.is_some(), &mut writer).await?;
 
         // The announcement is not sent here. It goes out on the first health
         // tick, from the same code that repeats it — see `run_connected`. That
@@ -692,13 +825,22 @@ impl Session {
         // No address means voice goes through the tunnel: either the rider
         // asked for that, or the server's own address could not be resolved —
         // and the cipher is kept either way, because the tunnel needs it too.
-        let mut udp = match (voice_peer, state.crypt.take()) {
-            (Some(peer), Some(crypt)) => match VoiceSocket::bind(peer, crypt).await {
+        let udp = match (voice_peer, state.crypt.take()) {
+            (Some(peer), Some(crypt)) => match VoiceSocket::try_bind(peer, crypt).await {
                 Ok(mut s) => {
                     let _ = s.send_ping(now_millis()).await;
+                    state.udp_retry.reopened();
                     Some(s)
                 }
-                Err(_) => None, // UDP unavailable; the tunnel still works
+                // UDP unavailable for now; the tunnel still works, and the
+                // cipher is kept so UDP can be tried again later.
+                Err(err) => {
+                    let (e, crypt) = *err;
+                    tracing::warn!("could not open the UDP socket ({e}), tunnelling voice");
+                    state.crypt = Some(crypt);
+                    state.udp_retry.failed(Instant::now());
+                    None
+                }
             },
             (None, crypt) => {
                 state.crypt = crypt;
@@ -725,6 +867,29 @@ impl Session {
         // action to be discovered by refusal.
         ask_rights_for(&mut writer, state.self_channel(state.self_session)).await?;
 
+        Ok(AttemptOutcome::Connected(Box::new(ConnectedAttempt {
+            reader,
+            writer,
+            udp,
+            voice_peer,
+            state,
+        })))
+    }
+
+    /// The steady-state loop once connected.
+    async fn run_connected(
+        &mut self,
+        conn: ConnectedAttempt,
+        commands: &mut mpsc::Receiver<SessionCommand>,
+        pending_commands: &mut VecDeque<SessionCommand>,
+    ) -> Result<DisconnectReason> {
+        let ConnectedAttempt {
+            reader,
+            mut writer,
+            mut udp,
+            voice_peer,
+            mut state,
+        } = conn;
         // From here the reader lives in its own task; see [`spawn_reader`].
         //
         // The guard aborts that task however this connection ends. Without
@@ -733,18 +898,10 @@ impl Session {
         // that socket open too: one task and one connection leaked per ping
         // timeout, for as long as the app ran.
         let (mut messages, _reader_task) = spawn_reader(reader);
-        self.run_connected(&mut messages, &mut writer, &mut udp, &mut state)
-            .await
-    }
+        let writer = &mut writer;
+        let udp = &mut udp;
+        let state = &mut state;
 
-    /// The steady-state loop once connected.
-    async fn run_connected(
-        &mut self,
-        messages: &mut mpsc::Receiver<Result<(u16, Vec<u8>)>>,
-        writer: &mut ControlWriter,
-        udp: &mut Option<VoiceSocket>,
-        state: &mut LiveState,
-    ) -> Result<DisconnectReason> {
         // **Speech recorded while this session was not connected is thrown
         // away, not sent.** The engine fans every frame out to every session
         // whether or not it is up, and this channel is read only from here, so
@@ -755,6 +912,17 @@ impl Session {
         let stale = discard_queued(&mut self.audio.outgoing);
         if stale > 0 {
             tracing::info!("dropped {stale} voice frames queued while not connected");
+        }
+
+        while let Some(cmd) = pending_commands.pop_front() {
+            match cmd {
+                SessionCommand::Disconnect | SessionCommand::Shutdown => {
+                    self.reconnect.stop();
+                    writer.shutdown().await;
+                    return Ok(DisconnectReason::UserRequested);
+                }
+                c => self.handle_command(c, state, writer).await?,
+            }
         }
         let mut was_silenced = state.server_silences_us();
 
@@ -793,24 +961,16 @@ impl Session {
                         }
                     };
                     state.last_heard = Instant::now();
-                    if let Some(reason) = self.handle_control(msg_type, &payload, state, writer).await? {
+                    if let Some(reason) = self
+                        .handle_control(msg_type, &payload, state, writer)
+                        .await?
+                    {
                         return Ok(reason);
                     }
                     // Applied here because this is where the cipher is: the UDP
                     // socket owns it while one exists, and `state.crypt` only
                     // before the socket is built.
-                    if let Some(iv) = state.pending_decrypt_iv.take() {
-                        let applied = match udp.as_mut() {
-                            Some(s) => s.set_decrypt_iv(&iv),
-                            None => match state.crypt.as_mut() {
-                                Some(c) => c.set_decrypt_iv(&iv),
-                                None => Ok(()),
-                            },
-                        };
-                        if let Err(e) = applied {
-                            tracing::warn!("server sent a resync nonce we could not use: {e}");
-                        }
-                    }
+                    flush_pending_crypt(state, udp, voice_peer.is_some(), writer).await?;
                 }
 
                 // --- UDP voice ---------------------------------------------
@@ -823,6 +983,7 @@ impl Session {
                         Ok(Some(UdpEvent::Pong { rtt })) => {
                             state.stats.udp_ping_ms = rtt.as_secs_f32() * 1000.0;
                             state.udp_ping.record(state.stats.udp_ping_ms);
+                            state.udp_retry.proven();
                             if state.transport != Transport::Udp {
                                 state.transport = Transport::Udp;
                                 tracing::info!("voice now direct over UDP");
@@ -839,10 +1000,16 @@ impl Session {
                             writer.send(MessageType::CryptSetup, &m).await?;
                         }
                         Ok(Some(UdpEvent::Rejected(_))) | Ok(None) => {}
-                        Err(_) => {
+                        Err(e) => {
                             // The UDP socket died; drop to the tunnel rather than
-                            // tearing down a working control connection.
-                            *udp = None;
+                            // tearing down a working control connection — and
+                            // keep the cipher, so a new socket can be opened
+                            // once the network settles. See `UdpRetry`.
+                            tracing::warn!("UDP socket error: {e}");
+                            if let Some(s) = udp.take() {
+                                state.crypt = Some(s.into_crypt());
+                            }
+                            state.udp_retry.failed(Instant::now());
                             if state.transport != Transport::TcpTunnel {
                                 state.transport = Transport::TcpTunnel;
                                 tracing::warn!("UDP socket failed, tunnelling voice over TCP");
@@ -897,7 +1064,7 @@ impl Session {
                 }
 
                 // --- commands ----------------------------------------------
-                cmd = self.commands.recv() => {
+                cmd = commands.recv() => {
                     match cmd {
                         Some(SessionCommand::Disconnect) => {
                             self.reconnect.stop();
@@ -959,17 +1126,53 @@ impl Session {
                             voice_still_arriving,
                         });
                     }
-                    // Fall back to the tunnel if UDP goes quiet mid-session.
-                    if state.transport == Transport::Udp
-                        && !udp.as_ref().map(|s| s.is_healthy(now)).unwrap_or(false)
-                    {
-                        state.transport = Transport::TcpTunnel;
-                        // Worth a line of its own: voice keeps working, so
-                        // nothing else announces it, yet it changes latency and
-                        // is the usual reason a link "sounds worse" for no
-                        // visible cause.
-                        tracing::warn!("UDP went quiet, tunnelling voice over TCP");
-                        self.emit(SessionEvent::TransportChanged(Transport::TcpTunnel)).await;
+                    // Try UDP again if its socket died earlier.
+                    if udp.is_none() && state.udp_retry.is_due(now) {
+                        if let Some((peer, crypt)) = take_cipher_for_retry(voice_peer, state) {
+                            match VoiceSocket::try_bind(peer, crypt).await {
+                                Ok(mut s) => {
+                                    // Back on the tunnel until a pong proves it.
+                                    let _ = s.send_ping(now_millis()).await;
+                                    state.udp_retry.reopened();
+                                    tracing::info!("opened a new UDP socket, probing it");
+                                    *udp = Some(s);
+                                }
+                                Err(err) => {
+                                    let (e, crypt) = *err;
+                                    state.crypt = Some(crypt);
+                                    state.udp_retry.failed(now);
+                                    tracing::warn!("still cannot open a UDP socket: {e}");
+                                }
+                            }
+                        }
+                    }
+                    // Fall back to the tunnel if UDP goes quiet mid-session, or
+                    // drop an unverified socket that never got a pong so
+                    // `UdpRetry` can rebind a fresh one.
+                    let udp_dead = udp.as_ref().is_some_and(|s| {
+                        (state.transport == Transport::Udp && !s.is_healthy(now))
+                            || (state.transport == Transport::TcpTunnel
+                                && s.is_stale_unverified(now))
+                    });
+                    if udp_dead {
+                        if state.transport != Transport::TcpTunnel {
+                            state.transport = Transport::TcpTunnel;
+                            // Worth a line of its own: voice keeps working, so
+                            // nothing else announces it, yet it changes latency
+                            // and is the usual reason a link "sounds worse" for
+                            // no visible cause.
+                            tracing::warn!("UDP went quiet, tunnelling voice over TCP");
+                            self.emit(SessionEvent::TransportChanged(Transport::TcpTunnel))
+                                .await;
+                        } else {
+                            tracing::warn!(
+                                "UDP probe timed out without a pong, dropping dead socket"
+                            );
+                        }
+                        if let Some(dead) = udp.take() {
+                            state.crypt = Some(dead.into_crypt());
+                        }
+                        state.udp_retry.failed(now);
                     }
                     state.stats.transport = Some(state.transport.into());
                     self.emit(SessionEvent::Stats(state.stats)).await;
@@ -992,8 +1195,8 @@ impl Session {
                             writer.send(MessageType::UserStats, &m).await?;
                         }
                     }
-                    if state.quality_fresh {
-                        state.quality_fresh = false;
+                    let stale_cleared = state.expire_stale_talkers(now);
+                    if std::mem::take(&mut state.quality_fresh) || stale_cleared {
                         self.emit(SessionEvent::Users(state.user_list())).await;
                     }
 
@@ -1111,17 +1314,8 @@ impl Session {
             }
         }
         if let Some(session) = packet.session {
-            if let Some(u) = state.users.get_mut(&session) {
-                if !u.talking {
-                    u.talking = true;
-                    self.emit(SessionEvent::Talking {
-                        session,
-                        talking: true,
-                    })
-                    .await;
-                }
-            }
             if packet.terminator {
+                state.last_voice_at.remove(&session);
                 if let Some(u) = state.users.get_mut(&session) {
                     u.talking = false;
                 }
@@ -1130,6 +1324,18 @@ impl Session {
                     talking: false,
                 })
                 .await;
+            } else {
+                state.last_voice_at.insert(session, Instant::now());
+                if let Some(u) = state.users.get_mut(&session) {
+                    if !u.talking {
+                        u.talking = true;
+                        self.emit(SessionEvent::Talking {
+                            session,
+                            talking: true,
+                        })
+                        .await;
+                    }
+                }
             }
         }
         crate::net::stats::note_voice_in();
@@ -1181,25 +1387,7 @@ impl Session {
             }
             MessageType::CryptSetup => {
                 let m = mumble::CryptSetup::decode(payload)?;
-                match (m.key, m.client_nonce, m.server_nonce) {
-                    (Some(k), Some(cn), Some(sn)) => {
-                        // client_nonce is our encrypt IV, server_nonce our decrypt IV.
-                        state.crypt = Some(CryptState::new(&k, &cn, &sn)?);
-                    }
-                    (None, None, Some(sn)) => {
-                        // A resync of the decrypt IV alone: either the answer
-                        // to our own request, or the server volunteering one.
-                        //
-                        // **Kept for the caller to apply**, because once the
-                        // session is connected the cipher lives inside the UDP
-                        // socket rather than here — applying it to
-                        // `state.crypt` would land on a `None` and the resync
-                        // would silently do nothing, which is exactly how this
-                        // path used to fail.
-                        state.pending_decrypt_iv = Some(sn.to_vec());
-                    }
-                    _ => {}
-                }
+                apply_crypt_setup(state, m, Instant::now())?;
             }
             MessageType::ServerConfig => {
                 let m = mumble::ServerConfig::decode(payload)?;
@@ -1316,8 +1504,10 @@ impl Session {
                     if let Some(mu) = m.max_users {
                         e.max_users = mu;
                     }
-                    self.emit(SessionEvent::Channels(state.channel_list()))
-                        .await;
+                    if state.self_session.is_some() {
+                        self.emit(SessionEvent::Channels(state.channel_list()))
+                            .await;
+                    }
                 }
             }
             MessageType::ChannelRemove => {
@@ -1329,8 +1519,10 @@ impl Session {
                     self.emit(SessionEvent::Listening(state.listening.clone()))
                         .await;
                 }
-                self.emit(SessionEvent::Channels(state.channel_list()))
-                    .await;
+                if state.self_session.is_some() {
+                    self.emit(SessionEvent::Channels(state.channel_list()))
+                        .await;
+                }
             }
             MessageType::UserState => {
                 let m = mumble::UserState::decode(payload)?;
@@ -1479,10 +1671,12 @@ impl Session {
                         }
                         state.blobs.note_texture_hash(s, h);
                     }
-                    self.emit(SessionEvent::Users(state.user_list())).await;
-                    if occupancy_changed {
-                        self.emit(SessionEvent::Channels(state.channel_list()))
-                            .await;
+                    if state.self_session.is_some() {
+                        self.emit(SessionEvent::Users(state.user_list())).await;
+                        if occupancy_changed {
+                            self.emit(SessionEvent::Channels(state.channel_list()))
+                                .await;
+                        }
                     }
                     // After the roster, so a change to our own entry — moving
                     // into a channel we may not speak in, or out of one — is
@@ -1711,16 +1905,19 @@ impl Session {
             MessageType::UserRemove => {
                 let m = mumble::UserRemove::decode(payload)?;
                 state.users.remove(&m.session);
+                state.last_voice_at.remove(&m.session);
                 state.quality.remove(&m.session);
                 state.blobs.forget(m.session);
                 // The number goes back to the server and may be handed to
                 // somebody who runs something else entirely.
                 state.peers.forget(m.session);
-                self.emit(SessionEvent::Users(state.user_list())).await;
-                // They were standing in a channel, and the count beside it is
-                // ours to keep true.
-                self.emit(SessionEvent::Channels(state.channel_list()))
-                    .await;
+                if state.self_session.is_some() {
+                    self.emit(SessionEvent::Users(state.user_list())).await;
+                    // They were standing in a channel, and the count beside it is
+                    // ours to keep true.
+                    self.emit(SessionEvent::Channels(state.channel_list()))
+                        .await;
+                }
             }
             MessageType::TextMessage => {
                 let m = mumble::TextMessage::decode(payload)?;
@@ -1809,7 +2006,9 @@ impl Session {
                 if id == peers::DATA_ID_HELLO {
                     if let Some(hello) = m.data.as_deref().and_then(peers::decode_hello) {
                         state.peers.on_hello(sender, hello);
-                        self.emit(SessionEvent::Users(state.user_list())).await;
+                        if state.self_session.is_some() {
+                            self.emit(SessionEvent::Users(state.user_list())).await;
+                        }
                     }
                 } else if id == peers::DATA_ID_MUTE {
                     // Only from somebody who has said they run MumbleWay, so
@@ -1839,7 +2038,9 @@ impl Session {
                     }
                     if let Some(muted) = m.data.as_deref().and_then(peers::decode_muted_you) {
                         state.peers.note_muted_us(sender, muted);
-                        self.emit(SessionEvent::Users(state.user_list())).await;
+                        if state.self_session.is_some() {
+                            self.emit(SessionEvent::Users(state.user_list())).await;
+                        }
                     }
                 }
                 // Other `mumbleway/` IDs are reserved for the exchanges this
@@ -2408,6 +2609,78 @@ fn discard_queued<T>(rx: &mut mpsc::Receiver<T>) -> usize {
     n
 }
 
+/// Applies a decoded `CryptSetup` control message to `state`.
+fn apply_crypt_setup(state: &mut LiveState, m: mumble::CryptSetup, now: Instant) -> Result<()> {
+    match (m.key, m.client_nonce, m.server_nonce) {
+        (Some(k), Some(cn), Some(sn)) => {
+            // client_nonce is our encrypt IV, server_nonce our decrypt IV.
+            let crypt = CryptState::new(&k, &cn, &sn)?;
+            state.crypt = Some(crypt.clone());
+            state.pending_crypt = Some(crypt);
+            state.pending_decrypt_iv = None;
+        }
+        // An empty CryptSetup from the server is the same question we ask it:
+        // "tell me your nonce". Throttle replies so rapid empty bursts cannot
+        // flood the control channel.
+        (None, None, None) => {
+            let cooled = |t| now.saturating_duration_since(t) >= NONCE_REPLY_COOLDOWN;
+            if state.last_nonce_reply.is_none_or(cooled) {
+                state.nonce_requested = true;
+            }
+        }
+        (None, None, Some(sn)) => {
+            // A resync of the decrypt IV alone: either the answer to our own
+            // request, or the server volunteering one.
+            //
+            // **Kept for the caller to apply**, because once the session is
+            // connected the cipher lives inside the UDP socket rather than here
+            // — applying it to `state.crypt` would land on a `None` and the
+            // resync would silently do nothing, which is exactly how this path
+            // used to fail.
+            state.pending_decrypt_iv = Some(sn.to_vec());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Applies queued cipher updates to the active cipher holder (`udp` if open,
+/// otherwise `state.crypt`) and sends a `nonce_reply` if requested.
+async fn flush_pending_crypt(
+    state: &mut LiveState,
+    udp: &mut Option<VoiceSocket>,
+    has_peer: bool,
+    writer: &mut ControlWriter,
+) -> Result<()> {
+    apply_pending_cipher(state, udp, has_peer, Instant::now());
+    if let Some(iv) = state.pending_decrypt_iv.take() {
+        let applied = match udp.as_mut() {
+            Some(s) => s.set_decrypt_iv(&iv),
+            None => match state.crypt.as_mut() {
+                Some(c) => c.set_decrypt_iv(&iv),
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = applied {
+            tracing::warn!("server sent a resync nonce we could not use: {e}");
+        }
+    }
+    if std::mem::take(&mut state.nonce_requested) {
+        let iv = match udp.as_ref() {
+            Some(s) => Some(s.encrypt_iv().to_vec()),
+            None => state.crypt.as_ref().map(|c| c.encrypt_iv().to_vec()),
+        };
+        if let Some(iv) = iv {
+            tracing::info!("server asked for our voice nonce, sending it");
+            writer
+                .send(MessageType::CryptSetup, &nonce_reply(iv))
+                .await?;
+            state.last_nonce_reply = Some(Instant::now());
+        }
+    }
+    Ok(())
+}
+
 /// Sends a control-channel `Ping` and, when a voice socket exists, a UDP ping.
 async fn send_ping(
     writer: &mut ControlWriter,
@@ -2440,6 +2713,52 @@ async fn send_ping(
     Ok(())
 }
 
+/// Hands a queued full rekey to the open UDP socket. With no socket open the
+/// cipher stays in `state.crypt` for the next bind, and — when there is a UDP
+/// peer at all — a bind is scheduled: a `CryptSetup` that arrives after
+/// `ServerSync` found no cipher at the initial bind, and nothing else would
+/// ever try UDP for this session. Without a peer (voice tunnelled on purpose)
+/// nothing is scheduled; the cipher stays for the tunnel's nonce replies.
+fn apply_pending_cipher(
+    state: &mut LiveState,
+    udp: &mut Option<VoiceSocket>,
+    has_peer: bool,
+    now: Instant,
+) {
+    if let Some(crypt) = state.pending_crypt.take() {
+        match udp.as_mut() {
+            Some(s) => {
+                s.set_crypt(crypt);
+                state.crypt = None;
+            }
+            None if has_peer => state.udp_retry.arm(now),
+            None => {}
+        }
+    }
+}
+
+/// The peer and cipher for a UDP retry, or nothing. The cipher is taken only
+/// once a peer is known, so a session without one keeps it for answering the
+/// server's nonce requests over the tunnel.
+fn take_cipher_for_retry(
+    voice_peer: Option<std::net::SocketAddr>,
+    state: &mut LiveState,
+) -> Option<(std::net::SocketAddr, CryptState)> {
+    let peer = voice_peer?;
+    let crypt = state.crypt.take()?;
+    Some((peer, crypt))
+}
+
+/// Our answer to a server's empty `CryptSetup`: our encrypt nonce, which is
+/// what the server decrypts our packets with, and nothing else.
+fn nonce_reply(encrypt_iv: Vec<u8>) -> mumble::CryptSetup {
+    mumble::CryptSetup {
+        key: None,
+        client_nonce: Some(encrypt_iv.into()),
+        server_nonce: None,
+    }
+}
+
 /// Milliseconds since the Unix epoch, used for ping timestamps.
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -2453,9 +2772,693 @@ pub type EventSender = mpsc::Sender<SessionEvent>;
 pub type CommandSender = mpsc::Sender<SessionCommand>;
 pub type SharedIdentity = Arc<Identity>;
 
+/// Holds a command that arrived during a handshake, to run once connected.
+///
+/// Commands that only set state keep their latest value, so a rider dragging
+/// a control during a stalled connect costs one entry, not hundreds. Anything
+/// else is kept in order up to [`MAX_PENDING_COMMANDS`]; past that it is
+/// dropped with a warning rather than buffered without limit.
+fn queue_pending_command(pending: &mut VecDeque<SessionCommand>, cmd: SessionCommand) {
+    if matches!(
+        cmd,
+        SessionCommand::SetSelfMute(_)
+            | SessionCommand::SetSelfDeaf(_)
+            | SessionCommand::JoinChannel(_)
+    ) {
+        let kind = std::mem::discriminant(&cmd);
+        pending.retain(|c| std::mem::discriminant(c) != kind);
+    }
+    if pending.len() >= MAX_PENDING_COMMANDS {
+        // The diagnostics log can be shared. Commands can contain message
+        // text or access tokens, neither of which belongs in it.
+        tracing::warn!("dropping a command because the handshake queue is full");
+        return;
+    }
+    pending.push_back(cmd);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::frame;
+    use prost::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
+
+    struct BridgeHandles {
+        _out_tx: mpsc::Sender<(u64, Vec<u8>, bool)>,
+        _in_rx: mpsc::Receiver<VoicePacket>,
+    }
+
+    fn test_bridge() -> (AudioBridge, BridgeHandles) {
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (in_tx, in_rx) = mpsc::channel(8);
+        (
+            AudioBridge {
+                outgoing: out_rx,
+                incoming: in_tx,
+            },
+            BridgeHandles {
+                _out_tx: out_tx,
+                _in_rx: in_rx,
+            },
+        )
+    }
+
+    fn test_session(
+        port: u16,
+    ) -> (
+        Session,
+        mpsc::Receiver<SessionEvent>,
+        mpsc::Sender<SessionCommand>,
+        BridgeHandles,
+    ) {
+        let profile = ServerProfile::new("Test", "127.0.0.1", port, "rider");
+        let identity = Identity::generate("rider").unwrap();
+        let config = SessionConfig {
+            profile,
+            identity,
+            client_name: "MumbleWay Test".into(),
+            app_version: "0.0-test".into(),
+            mic_mode_hint: String::new(),
+            backoff: BackoffPolicy::default(),
+        };
+        let (ev_tx, ev_rx) = mpsc::channel(128);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (audio, handles) = test_bridge();
+        (
+            Session::new(config, ev_tx, cmd_rx, audio),
+            ev_rx,
+            cmd_tx,
+            handles,
+        )
+    }
+
+    fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        let id = Identity::generate("127.0.0.1").unwrap();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut id.cert_pem.as_bytes())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut id.key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+    }
+
+    async fn read_ctrl<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<(u16, Vec<u8>)> {
+        let mut hdr = [0u8; frame::HEADER_LEN];
+        stream.read_exact(&mut hdr).await.ok()?;
+        let parsed = frame::Header::parse(&hdr).ok()?;
+        let mut body = vec![0u8; parsed.length];
+        if parsed.length > 0 {
+            stream.read_exact(&mut body).await.ok()?;
+        }
+        Some((parsed.msg_type, body))
+    }
+
+    fn make_user(session: u32, name: &str) -> UserInfo {
+        UserInfo {
+            session,
+            name: name.into(),
+            channel_id: 0,
+            mute: false,
+            deaf: false,
+            self_mute: false,
+            self_deaf: false,
+            talking: false,
+            local_mute: false,
+            suppress: false,
+            mumbleway: None,
+            user_id: None,
+            quality: None,
+            muted_you: false,
+            comment: String::new(),
+            priority_speaker: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_aborts_connecting_immediately_without_reconnecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let (session, mut ev_rx, cmd_tx, _bridge) = test_session(port);
+        let handle = tokio::spawn(session.run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .expect("expected Connecting state")
+                .unwrap();
+            if matches!(ev, SessionEvent::State(ConnectionState::Connecting)) {
+                break;
+            }
+        }
+
+        cmd_tx.send(SessionCommand::Disconnect).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(left, ev_rx.recv())
+                .await
+                .expect("Disconnect must abort Connecting promptly")
+                .unwrap();
+            match ev {
+                SessionEvent::State(ConnectionState::Reconnecting { .. }) => {
+                    panic!("spurious Reconnecting emitted on user Disconnect");
+                }
+                SessionEvent::State(ConnectionState::Disconnected { .. }) => break,
+                _ => {}
+            }
+        }
+
+        drop(cmd_tx);
+        let res = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(res.is_ok(), "session must exit once command sender drops");
+        res.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_connecting_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let (session, mut ev_rx, cmd_tx, _bridge) = test_session(port);
+        let handle = tokio::spawn(session.run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, SessionEvent::State(ConnectionState::Connecting)) {
+                break;
+            }
+        }
+
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("Shutdown must abort Connecting promptly")
+            .unwrap();
+        while let Ok(ev) = ev_rx.try_recv() {
+            assert!(!matches!(
+                ev,
+                SessionEvent::State(ConnectionState::Reconnecting { .. })
+            ));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_aborts_handshaking_immediately_without_reconnecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = test_tls_acceptor();
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = read_ctrl(&mut tls).await;
+                    let _ = read_ctrl(&mut tls).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        });
+
+        let (session, mut ev_rx, cmd_tx, _bridge) = test_session(port);
+        let handle = tokio::spawn(session.run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .expect("expected Handshaking state")
+                .unwrap();
+            if matches!(ev, SessionEvent::State(ConnectionState::Handshaking)) {
+                break;
+            }
+        }
+
+        cmd_tx.send(SessionCommand::Disconnect).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(left, ev_rx.recv())
+                .await
+                .expect("Disconnect must abort Handshaking promptly")
+                .unwrap();
+            match ev {
+                SessionEvent::State(ConnectionState::Reconnecting { .. }) => {
+                    panic!("spurious Reconnecting emitted on user Disconnect");
+                }
+                SessionEvent::State(ConnectionState::Disconnected { .. }) => break,
+                _ => {}
+            }
+        }
+
+        drop(cmd_tx);
+        let res = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(res.is_ok(), "session must exit");
+        res.unwrap().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn network_hints_during_the_handshake_do_not_crowd_out_queued_commands() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = test_tls_acceptor();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = oneshot::channel();
+        let (muted_tx, muted_rx) = oneshot::channel();
+
+        let _server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = proceed_rx.await;
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_ctrl(&mut tls).await;
+            let _ = read_ctrl(&mut tls).await;
+
+            let self_user = mumble::UserState {
+                session: Some(2),
+                name: Some("rider".into()),
+                channel_id: Some(0),
+                ..Default::default()
+            };
+            let user_pkt = frame::encode_proto(MessageType::UserState, &self_user);
+            tls.write_all(&user_pkt).await.unwrap();
+            let sync = mumble::ServerSync {
+                session: Some(2),
+                permissions: Some(0),
+                ..Default::default()
+            };
+            let sync_pkt = frame::encode_proto(MessageType::ServerSync, &sync);
+            tls.write_all(&sync_pkt).await.unwrap();
+            tls.flush().await.unwrap();
+
+            while let Some((msg_type, body)) = read_ctrl(&mut tls).await {
+                if MessageType::from_u16(msg_type) == Some(MessageType::UserState) {
+                    let msg = mumble::UserState::decode(&body[..]).unwrap();
+                    if msg.self_mute == Some(true) {
+                        let _ = muted_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (session, mut ev_rx, cmd_tx, _bridge) = test_session(port);
+        let handle = tokio::spawn(session.run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, SessionEvent::State(ConnectionState::Connecting)) {
+                break;
+            }
+        }
+        accepted_rx.await.unwrap();
+
+        // A live-link hint must not occupy the bounded queue during a stalled
+        // handshake. The ordinary command arriving after the burst still runs.
+        for _ in 0..=MAX_PENDING_COMMANDS {
+            cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        }
+        cmd_tx
+            .send(SessionCommand::SetSelfMute(true))
+            .await
+            .unwrap();
+        let _ = proceed_tx.send(());
+
+        let saw_mute = tokio::time::timeout(Duration::from_secs(3), muted_rx)
+            .await
+            .expect("buffered SetSelfMute must reach server once connected")
+            .unwrap();
+        assert!(saw_mute);
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn handshake_defers_channel_and_user_emits_until_server_sync() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = test_tls_acceptor();
+
+        let _server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let _ = read_ctrl(&mut tls).await;
+            let _ = read_ctrl(&mut tls).await;
+
+            for (id, parent, name) in [(0, None, "Root"), (1, Some(0), "Lobby")] {
+                let ch = mumble::ChannelState {
+                    channel_id: Some(id),
+                    parent,
+                    name: Some(name.into()),
+                    ..Default::default()
+                };
+                let pkt = frame::encode_proto(MessageType::ChannelState, &ch);
+                tls.write_all(&pkt).await.unwrap();
+            }
+            for (sess, name) in [(1, "alice"), (2, "rider")] {
+                let u = mumble::UserState {
+                    session: Some(sess),
+                    name: Some(name.into()),
+                    channel_id: Some(0),
+                    ..Default::default()
+                };
+                let pkt = frame::encode_proto(MessageType::UserState, &u);
+                tls.write_all(&pkt).await.unwrap();
+            }
+            let sync = mumble::ServerSync {
+                session: Some(2),
+                permissions: Some(0),
+                ..Default::default()
+            };
+            let sync_pkt = frame::encode_proto(MessageType::ServerSync, &sync);
+            tls.write_all(&sync_pkt).await.unwrap();
+            tls.flush().await.unwrap();
+
+            while let Some((msg_type, _)) = read_ctrl(&mut tls).await {
+                if MessageType::from_u16(msg_type) == Some(MessageType::PermissionQuery) {
+                    let bob = mumble::UserState {
+                        session: Some(3),
+                        name: Some("bob".into()),
+                        channel_id: Some(1),
+                        ..Default::default()
+                    };
+                    let pkt = frame::encode_proto(MessageType::UserState, &bob);
+                    tls.write_all(&pkt).await.unwrap();
+                    tls.flush().await.unwrap();
+                    break;
+                }
+            }
+            while read_ctrl(&mut tls).await.is_some() {}
+        });
+
+        let (session, mut ev_rx, cmd_tx, _bridge) = test_session(port);
+        let handle = tokio::spawn(session.run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(left, ev_rx.recv())
+                .await
+                .expect("expected post-sync Users event with bob")
+                .unwrap();
+            let done = matches!(&ev, SessionEvent::Users(u) if u.len() == 3);
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+
+        let connected_idx = events
+            .iter()
+            .position(|e| matches!(e, SessionEvent::State(ConnectionState::Connected)))
+            .expect("Connected event must be emitted");
+
+        assert!(
+            !events[..connected_idx]
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Channels(_) | SessionEvent::Users(_))),
+            "incremental Channels/Users must not be emitted before ServerSync"
+        );
+
+        let first_ch = events[connected_idx..]
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::Channels(c) => Some(c),
+                _ => None,
+            })
+            .expect("snapshot Channels emitted after Connected");
+        assert_eq!(first_ch.len(), 2);
+
+        let first_users = events[connected_idx..]
+            .iter()
+            .find_map(|e| match e {
+                SessionEvent::Users(u) => Some(u),
+                _ => None,
+            })
+            .expect("snapshot Users emitted after Connected");
+        assert_eq!(first_users.len(), 2);
+
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn stale_talking_users_expire_and_terminator_clears_last_voice_at() {
+        let (audio, _bridge) = test_bridge();
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let inner = SessionInner {
+            config: SessionConfig {
+                profile: ServerProfile::new("Test", "127.0.0.1", 64738, "rider"),
+                identity: Identity::generate("rider").unwrap(),
+                client_name: "Test".into(),
+                app_version: "0.0".into(),
+                mic_mode_hint: String::new(),
+                backoff: BackoffPolicy::default(),
+            },
+            events: ev_tx,
+            audio,
+            reconnect: ReconnectState::new(BackoffPolicy::default()),
+            accept_cert_once: false,
+        };
+        let mut state = LiveState::new();
+        state.self_session = Some(99);
+        state.users.insert(1, make_user(1, "alice"));
+        state.users.insert(2, make_user(2, "bob"));
+
+        let pkt = |session, terminator| VoicePacket {
+            session: Some(session),
+            target: 0,
+            sequence: 1,
+            opus: vec![1],
+            terminator,
+            position: None,
+        };
+        inner.on_voice(pkt(1, false), &mut state).await;
+        inner.on_voice(pkt(2, false), &mut state).await;
+        assert!(state.users[&1].talking);
+        assert!(state.users[&2].talking);
+        assert!(state.last_voice_at.contains_key(&1));
+        assert!(state.last_voice_at.contains_key(&2));
+
+        // Terminator clears talking and last_voice_at immediately.
+        inner.on_voice(pkt(2, true), &mut state).await;
+        assert!(!state.users[&2].talking);
+        assert!(!state.last_voice_at.contains_key(&2));
+
+        // Before 600 ms, session 1 remains talking.
+        let t_voice1 = state.last_voice_at[&1];
+        assert!(!state.expire_stale_talkers(t_voice1 + Duration::from_millis(599)));
+        assert!(state.users[&1].talking);
+
+        // At >= 600 ms without another voice packet, session 1 stops talking.
+        assert!(state.expire_stale_talkers(t_voice1 + TALKING_TIMEOUT));
+        assert!(!state.users[&1].talking);
+        assert!(!state.last_voice_at.contains_key(&1));
+        assert!(!state.expire_stale_talkers(t_voice1 + Duration::from_millis(800)));
+    }
+
+    #[test]
+    fn commands_queued_during_a_handshake_are_coalesced_and_bounded() {
+        let mut pending = VecDeque::new();
+        for i in 0..1000 {
+            queue_pending_command(&mut pending, SessionCommand::SetSelfMute(i % 2 == 0));
+            queue_pending_command(&mut pending, SessionCommand::JoinChannel(i));
+        }
+        assert_eq!(
+            pending.len(),
+            2,
+            "state setters keep only their latest value"
+        );
+        assert!(pending
+            .iter()
+            .any(|c| matches!(c, SessionCommand::SetSelfMute(false))));
+        assert!(pending
+            .iter()
+            .any(|c| matches!(c, SessionCommand::JoinChannel(999))));
+
+        for i in 0..500 {
+            queue_pending_command(
+                &mut pending,
+                SessionCommand::SendText {
+                    channel_id: None,
+                    message: format!("m{i}"),
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_PENDING_COMMANDS);
+        // Order is kept for what was accepted.
+        let first_text = pending
+            .iter()
+            .find_map(|c| match c {
+                SessionCommand::SendText { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(first_text, "m0");
+    }
+
+    #[test]
+    fn the_nonce_reply_carries_only_our_encrypt_iv() {
+        let iv = vec![7u8; 16];
+        let m = nonce_reply(iv.clone());
+        assert_eq!(m.client_nonce.as_deref(), Some(iv.as_slice()));
+        assert_eq!(m.key, None);
+        assert_eq!(m.server_nonce, None);
+    }
+
+    #[test]
+    fn an_empty_crypt_setup_is_what_a_nonce_request_looks_like() {
+        // The server's request is the same empty message we send it; check it
+        // survives encoding as "no fields at all", which is what the
+        // `(None, None, None)` arm matches.
+        use prost::Message;
+        let bytes = mumble::CryptSetup::default().encode_to_vec();
+        assert!(bytes.is_empty());
+        let m = mumble::CryptSetup::decode(bytes.as_slice()).unwrap();
+        assert_eq!((m.key, m.client_nonce, m.server_nonce), (None, None, None));
+    }
+
+    #[test]
+    fn full_crypt_setup_updates_both_crypt_and_pending_crypt() {
+        let mut state = LiveState::new();
+        let key = [0x11u8; 16];
+        let cn = [0x22u8; 16];
+        let sn = [0x33u8; 16];
+        let msg = mumble::CryptSetup {
+            key: Some(key.to_vec().into()),
+            client_nonce: Some(cn.to_vec().into()),
+            server_nonce: Some(sn.to_vec().into()),
+        };
+
+        apply_crypt_setup(&mut state, msg, Instant::now()).unwrap();
+        let crypt = state.crypt.as_ref().expect("state.crypt populated");
+        let pending = state.pending_crypt.as_ref().expect("pending_crypt queued");
+        assert_eq!(crypt.encrypt_iv(), &cn);
+        assert_eq!(crypt.decrypt_iv(), &sn);
+        assert_eq!(pending.encrypt_iv(), &cn);
+        assert_eq!(pending.decrypt_iv(), &sn);
+    }
+
+    #[test]
+    fn empty_crypt_setup_requests_are_throttled_to_one_per_second() {
+        let mut state = LiveState::new();
+        let t0 = Instant::now();
+
+        apply_crypt_setup(&mut state, mumble::CryptSetup::default(), t0).unwrap();
+        assert!(state.nonce_requested);
+
+        state.nonce_requested = false;
+        state.last_nonce_reply = Some(t0);
+
+        let too_soon = t0 + Duration::from_millis(500);
+        apply_crypt_setup(&mut state, mumble::CryptSetup::default(), too_soon).unwrap();
+        assert!(!state.nonce_requested);
+
+        let just_before = t0 + NONCE_REPLY_COOLDOWN - Duration::from_millis(1);
+        apply_crypt_setup(&mut state, mumble::CryptSetup::default(), just_before).unwrap();
+        assert!(!state.nonce_requested);
+
+        let after_cooldown = t0 + NONCE_REPLY_COOLDOWN;
+        apply_crypt_setup(&mut state, mumble::CryptSetup::default(), after_cooldown).unwrap();
+        assert!(state.nonce_requested);
+    }
+
+    #[test]
+    fn a_crypt_setup_after_server_sync_schedules_a_udp_bind() {
+        // ServerSync came first: the initial bind had no cipher and left UDP
+        // off with no retry scheduled.
+        let mut state = LiveState::new();
+        let t0 = Instant::now();
+        assert!(!state.udp_retry.is_due(t0));
+
+        let msg = mumble::CryptSetup {
+            key: Some(vec![0x11u8; 16].into()),
+            client_nonce: Some(vec![0x22u8; 16].into()),
+            server_nonce: Some(vec![0x33u8; 16].into()),
+        };
+        apply_crypt_setup(&mut state, msg, t0).unwrap();
+        let mut udp: Option<VoiceSocket> = None;
+        apply_pending_cipher(&mut state, &mut udp, true, t0);
+
+        assert!(state.pending_crypt.is_none());
+        assert!(state.crypt.is_some(), "the cipher waits for the bind");
+        assert!(
+            state.udp_retry.is_due(t0),
+            "the next health tick must open the voice socket"
+        );
+    }
+
+    #[test]
+    fn a_tunnel_only_session_keeps_its_cipher_through_health_ticks() {
+        // No UDP peer: voice is tunnelled on purpose, through a proxy say.
+        let mut state = LiveState::new();
+        let t0 = Instant::now();
+        let msg = mumble::CryptSetup {
+            key: Some(vec![0x11u8; 16].into()),
+            client_nonce: Some(vec![0x22u8; 16].into()),
+            server_nonce: Some(vec![0x33u8; 16].into()),
+        };
+        apply_crypt_setup(&mut state, msg, t0).unwrap();
+        let mut udp: Option<VoiceSocket> = None;
+        apply_pending_cipher(&mut state, &mut udp, false, t0);
+        assert!(!state.udp_retry.is_due(t0), "no peer, nothing to bind");
+
+        // What every health tick does when no socket is open.
+        for s in 1..=5 {
+            assert!(!state.udp_retry.is_due(t0 + Duration::from_secs(s)));
+            assert!(take_cipher_for_retry(None, &mut state).is_none());
+        }
+        let crypt = state.crypt.as_ref().expect("the cipher was dropped");
+        // A later nonce request can still be answered from it.
+        assert_eq!(crypt.encrypt_iv(), &[0x22u8; 16]);
+    }
+
+    #[test]
+    fn server_nonce_only_crypt_setup_queues_pending_decrypt_iv() {
+        let mut state = LiveState::new();
+        let sn = vec![0x44u8; 16];
+        let msg = mumble::CryptSetup {
+            key: None,
+            client_nonce: None,
+            server_nonce: Some(sn.clone().into()),
+        };
+
+        apply_crypt_setup(&mut state, msg, Instant::now()).unwrap();
+        assert_eq!(state.pending_decrypt_iv, Some(sn));
+        assert!(!state.nonce_requested);
+    }
 
     #[tokio::test]
     async fn dropping_the_guard_ends_a_task_stuck_forever() {
@@ -2522,9 +3525,6 @@ mod tests {
     }
 
     // --- NetworkAvailable --------------------------------------------------
-
-    use crate::net::frame;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Keeps the engine's ends of an [`AudioBridge`] open for a test.
     struct AudioKeepAlive {
@@ -2605,12 +3605,15 @@ mod tests {
 
     async fn fake_server() -> FakeServer {
         let mut bound = None;
-        for _ in 0..10 {
-            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = tcp.local_addr().unwrap();
-            if let Ok(udp) = tokio::net::UdpSocket::bind(addr).await {
-                bound = Some((tcp, udp, addr));
-                break;
+        // Windows sometimes assigns TCP ephemeral ports reserved for UDP.
+        // Pick a loopback port only after both sockets are bound.
+        for port in 15130..15230 {
+            if let Ok(tcp) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                let addr = tcp.local_addr().unwrap();
+                if let Ok(udp) = tokio::net::UdpSocket::bind(addr).await {
+                    bound = Some((tcp, udp, addr));
+                    break;
+                }
             }
         }
         let (listener, server_udp, addr) = bound.expect("bind matching TCP and UDP port");

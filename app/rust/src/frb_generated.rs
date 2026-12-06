@@ -38,7 +38,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.12.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1111608049;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1937450609;
 
 // Section: executor
 
@@ -3426,6 +3426,39 @@ fn wire__crate__api__mumbleway__set_output_volume_db_impl(
         },
     )
 }
+fn wire__crate__api__mumbleway__set_platform_audio_interrupted_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_platform_audio_interrupted",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_interrupted = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                (move || {
+                    let output_ok =
+                        crate::api::mumbleway::set_platform_audio_interrupted(api_interrupted)?;
+                    Ok(output_ok)
+                })(),
+            )
+        },
+    )
+}
 fn wire__crate__api__mumbleway__set_priority_speaker_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -5774,39 +5807,39 @@ fn pde_ffi_dispatcher_primary_impl(
         95 => {
             wire__crate__api__mumbleway__set_mic_mode_hint_impl(port, ptr, rust_vec_len, data_len)
         }
-        100 => wire__crate__api__mumbleway__set_priority_speaker_impl(
+        101 => wire__crate__api__mumbleway__set_priority_speaker_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        102 => wire__crate__api__mumbleway__set_self_deaf_impl(port, ptr, rust_vec_len, data_len),
-        103 => wire__crate__api__mumbleway__set_self_mute_impl(port, ptr, rust_vec_len, data_len),
-        107 => {
+        103 => wire__crate__api__mumbleway__set_self_deaf_impl(port, ptr, rust_vec_len, data_len),
+        104 => wire__crate__api__mumbleway__set_self_mute_impl(port, ptr, rust_vec_len, data_len),
+        108 => {
             wire__crate__api__mumbleway__set_user_local_mute_impl(port, ptr, rust_vec_len, data_len)
         }
-        108 => wire__crate__api__mumbleway__set_user_server_deaf_impl(
+        109 => wire__crate__api__mumbleway__set_user_server_deaf_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        109 => wire__crate__api__mumbleway__set_user_server_mute_impl(
+        110 => wire__crate__api__mumbleway__set_user_server_mute_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        111 => wire__crate__api__mumbleway__start_audio_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__api__mumbleway__start_engine_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__mumbleway__stop_audio_impl(port, ptr, rust_vec_len, data_len),
-        117 => wire__crate__api__mumbleway__trigger_context_action_impl(
+        112 => wire__crate__api__mumbleway__start_audio_impl(port, ptr, rust_vec_len, data_len),
+        114 => wire__crate__api__mumbleway__start_engine_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__api__mumbleway__stop_audio_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__api__mumbleway__trigger_context_action_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        118 => {
+        119 => {
             wire__crate__api__mumbleway__unregister_users_impl(port, ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -5893,22 +5926,27 @@ fn pde_ffi_dispatcher_sync_impl(
         97 => wire__crate__api__mumbleway__set_monitoring_impl(ptr, rust_vec_len, data_len),
         98 => wire__crate__api__mumbleway__set_noise_impl(ptr, rust_vec_len, data_len),
         99 => wire__crate__api__mumbleway__set_output_volume_db_impl(ptr, rust_vec_len, data_len),
-        101 => wire__crate__api__mumbleway__set_reverb_impl(ptr, rust_vec_len, data_len),
-        104 => wire__crate__api__mumbleway__set_simple_model_impl(ptr, rust_vec_len, data_len),
-        105 => wire__crate__api__mumbleway__set_tap_detection_impl(ptr, rust_vec_len, data_len),
-        106 => wire__crate__api__mumbleway__set_transmitting_impl(ptr, rust_vec_len, data_len),
-        110 => {
-            wire__crate__api__mumbleway__set_voice_communication_impl(ptr, rust_vec_len, data_len)
-        }
-        112 => wire__crate__api__mumbleway__start_diagnostic_recording_impl(
+        100 => wire__crate__api__mumbleway__set_platform_audio_interrupted_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        115 => {
+        102 => wire__crate__api__mumbleway__set_reverb_impl(ptr, rust_vec_len, data_len),
+        105 => wire__crate__api__mumbleway__set_simple_model_impl(ptr, rust_vec_len, data_len),
+        106 => wire__crate__api__mumbleway__set_tap_detection_impl(ptr, rust_vec_len, data_len),
+        107 => wire__crate__api__mumbleway__set_transmitting_impl(ptr, rust_vec_len, data_len),
+        111 => {
+            wire__crate__api__mumbleway__set_voice_communication_impl(ptr, rust_vec_len, data_len)
+        }
+        113 => wire__crate__api__mumbleway__start_diagnostic_recording_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        116 => {
             wire__crate__api__mumbleway__stop_diagnostic_recording_impl(ptr, rust_vec_len, data_len)
         }
-        116 => wire__crate__api__mumbleway__stop_test_tone_impl(ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__mumbleway__stop_test_tone_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

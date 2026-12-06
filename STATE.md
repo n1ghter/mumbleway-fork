@@ -2,33 +2,29 @@
 
 | PR | state | merge | head | branch | title |
 |---|---|---|---|---|---|
-| #61 | open | unstable | 967a0e7 | `docs/align-docs-licences-lockfiles` | docs: align docs and licences with code, drop unused aes-gcm |
-| #60 | open | unstable | 2eeb8f7 | `fix/mute-lookahead` | fix(audio): keep audio captured under mute out of the look-ahead |
-| #55 | open | unstable | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
-| #53 | open | clean | 079276b | `fix/ios-resume-session-rebuilt` | fix(ios): mark sessionRebuilt on audio interruption resume |
-| #52 | open | unstable | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
-| #51 | open | unstable | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
-| #50 | open | unstable | 4b5c8ca | `fix/session-abort-sync-and-talking-timeout` | fix(session): abort connect promptly and expire talking indicators |
-| #49 | open | unstable | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
-| #48 | open | unstable | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
-| #47 | open | unstable | 3d39c64 | `chore/remove-unused-tflite` | chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds |
-| #46 | open | unstable | 5072abd | `feat/desktop-global-hotkey` | feat(app): add opt-in global hotkeys for Windows and macOS |
+| #62 | open | dirty | 70b521b | `claude/project-thread-wnpxil` | Probe a live link at once when the network changes |
+| #61 | merged |  | 2c799ce | `docs/align-docs-licences-lockfiles` | docs: align docs and licences with code, drop unused aes-gcm |
+| #55 | open | clean | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
+| #52 | open | dirty | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
+| #51 | open | dirty | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
+| #50 | open | unstable | 4a3ce18 | `fix/session-abort-sync-and-talking-timeout` | fix(session): abort connect promptly and expire talking indicators |
+| #49 | open | clean | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
+| #48 | open | dirty | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
+| #47 | open | dirty | 3d39c64 | `chore/remove-unused-tflite` | chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds |
 | #44 | merged |  | 08bfcdb | `fix/audio-paydown-rt-cpal` | fix(audio): reuse dehiss scratch buffers, drop idle preview & sync cpal docs |
 | #43 | merged |  | 1817008 | `fix/crypto-varint-net-hardening` | fix(core): harden OCB2 replay history, ResyncGuard, varints, UDP pings & proxy URLs |
-| #42 | open | unstable | 0d58e4b | `fix/jitter-catchup-and-finished` | fix(audio): keep overlapping speech intact during jitter catch-up and reset finished state across utterances |
+| #42 | open | dirty | 0d58e4b | `fix/jitter-catchup-and-finished` | fix(audio): keep overlapping speech intact during jitter catch-up and reset finished state across utterances |
 | #38 | merged |  | e44c8c6 | `claude/project-thread-8u68tw-overlay-nag` | Ask for the overlay permission at most once at launch |
-| #36 | open | unstable | b470128 | `claude/project-thread-dechr1` | Add an Auto voice bitrate and a fixed-rate slider to Settings |
+| #36 | open | dirty | b470128 | `claude/project-thread-dechr1` | Add an Auto voice bitrate and a fixed-rate slider to Settings |
 | #33 | merged |  | 875af73 | `claude/project-thread-kv4q76-nick-hint` | feat(app): say when the suggested username was made up |
 | #31 | merged |  | 6301bb8 | `claude/project-thread-kv4q76-short-build-dir` | fix(windows): build the Rust library from a short target dir |
-| #30 | open | unstable | 0f1a687 | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
-| #29 | open | unstable | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
-| #22 | open | clean | a78079c | `claude/project-thread-5vllz9` | Let a desktop save the server QR code and copy the invite link |
+| #30 | open | dirty | 0f1a687 | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
+| #29 | open | dirty | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
 | #19 | open | unstable | fb3eeb3 | `fix/bt-headset-reclaim` | Put the call back on a Bluetooth headset that comes back |
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
-| #14 | open | unstable | 3e6eeed | `claude/project-thread-s7z5ty-udp` | Answer the server's crypt resync and get UDP back after a socket error (#4, #3) |
 
-Closed/merged: #13, #17, #45
+Closed/merged: #13, #14, #17, #22, #45, #46, #53, #60
 
 ## New comments since previous snapshot
 
@@ -70,6 +66,14 @@ Stopping the launch permission nag is a real usability fix, and keeping the fore
 
 With the default preference on but permission denied, the switch now looks enabled and its next tap disables the feature rather than opening Android settings. The rider has to toggle it off and then on to get the requested grant. Keep showing the stored preference if desired, but expose a separate permission action/status and test the denied-launch -> Settings recovery path.
 
+### #42 comment  by zavitax at 2026-11-30T19:29:12Z
+
+I found one more ordering case to cover before merging #42. Once `next_burst` is nonempty, `SpeakerBuffer::push` diverts all subsequent packets there. An old-tail packet can still arrive in time for a slot in the active utterance, but it no longer gets into that utterance.
+
+A focused test on this head queued a new zero-sequence burst, then delivered an in-time packet for the old burst whose terminator was still pending. On the next pop the buffer concealed the old slot instead of decoding its packet (one concealed and one decoded instead of zero concealed and two decoded). The existing re-key tests do not interleave an outstanding old-tail packet.
+
+Please keep still-playable old-tail packets in their original burst when they can be identified, and add a regression covering that interleaving. The overlapping-number case may need an explicit policy where the bursts can't be distinguished from numbering alone.
+
 ### #43 review COMMENTED by zavitax at 2026-11-27T22:34:18Z
 
 The varint, proxy, and malformed-ping fixes are useful independent hardening. Please split out or fix the replay-history reset, review against upstream expectations, and coordinate the `voice.rs` overlap with #14 before merging the bundle.
@@ -86,6 +90,31 @@ Confirmed the same-key resync now retains history. The new test covers both reje
 
 The scratch-buffer reuse is a straightforward real-time win, and retiring the idle preview worker fixes retained resources. No functional blocker found. Please exercise pause/resume and seeking around the idle boundary and keep the test additions when resolving the overlap with #42.
 
+### #52 comment  by zavitax at 2026-11-30T21:31:14Z
+
+I tested the exact release APK on a clean Android 35 emulator. The idle app had no MediaSession, Learn acquired one, a real Android media-key event saved the binding and released the session, leaving Settings during Learn released it, and a live local call acquired the session and released it on disconnect.
+
+Two things to address before merging:
+
+- After learning, Settings says "Listening for a remote" while `dumpsys media_session` confirms there is no MumbleWay session. Please make the diagnostic reflect idle vs genuinely listening rather than implying the saved binding owns the idle media keys.
+- Please cover ending the last call while a physical hold-to-talk media button is down, then releasing the button and calling again. Releasing `MediaSession` can remove the path for the key-up; the hold action depends on that event to clear transmit. Please ensure a teardown cannot leave transmit latched. The emulator's synthetic long key press did not enter the real hold path, so I have not claimed that case passed or that a live leak was observed.
+
+### #55 comment  by zavitax at 2026-11-30T17:28:38Z
+
+Could you revise the stale-lock recovery in `IdentityLock::acquire` before we merge this? The metadata check and unlink are separate operations. With two starts recovering the same stale lock, one can recreate the lock after the other checked its age, and the other can then unlink that new lock. Both starts can end up writing the identity pair concurrently, which this PR is meant to prevent.
+
+Please use an OS-held exclusive lock for the lifetime of the read/write transaction. Keep the lock file in place so all processes lock the same file, and let the OS release the lock when its owner exits. `core` declares Rust 1.82, so the implementation should not require newer standard-library file-lock APIs unless we separately decide to change that minimum.
+
+The focused identity tests passed on Windows. The current stale-lock test uses one recovering start, and the concurrent test starts from an empty directory. Please add coverage for concurrent starts after an abandoned lock, while keeping the existing identity-preservation tests.
+
+### #61 comment  by zavitax at 2026-11-30T21:07:15Z
+
+Please regenerate both Cargo lockfiles before we merge this. On the exact staged #61 tree, `cargo test --offline --locked --lib` refuses both `core/Cargo.lock` and `app/rust/Cargo.lock`. The normal build job can regenerate them because it does not use `--locked`, so the green PR run did not catch it.
+
+In a scratch checkout, `cargo tree --offline --depth 0` changes exactly one dependency edge in each lockfile: `crypto-common` no longer lists `rand_core` after AES-GCM is removed. No versions change. The regenerated app lock passes all 14 library tests with `--locked`.
+
+Please include the regenerated locks and verify both crates with `--locked` on the updated head.
+
 ## Issues
 
 - #54 open (0 comments, n1ghter): Client identity can be lost or lock out every connection after a bad write
@@ -93,19 +122,12 @@ The scratch-buffer reuse is a straightforward real-time win, and retiring the id
 - #40 open (0 comments, n1ghter): audio: reuse dehiss scratch buffers, drop idle preview chain, sync cpal docs & gate Paydown refill
 - #35 open (0 comments, n1ghter): Voice bitrate setting: Auto that follows the link, or a fixed rate
 - #28 open (0 comments, n1ghter): Tagged release claims all stores even when some uploads failed
-- #27 open (0 comments, n1ghter): Docs drift: 60 ms in README, privacy.md network list, stale files
-- #26 open (0 comments, n1ghter): Licences: add sonora/WebRTC, drop aes-gcm, clarify store distribution
 - #25 open (0 comments, n1ghter): Remove the unused TFLite / YAMNet stack from the app
 - #24 open (1 comments, n1ghter): CI: pin the Rust toolchain and actions, set permissions, audit deps
 - #23 open (0 comments, n1ghter): Passwords are stored in plain prefs and backed up; privacy.md says Keystore
-- #21 open (0 comments, n1ghter): Windows: the server QR code cannot be saved, and the share sheet sometimes fails
 - #20 open (1 comments, n1ghter): Use case: MumbleWay for team car quests (Encounter)
 - #18 open (1 comments, n1ghter): Android: call falls back to the phone speaker after a headset recharge or server reconnect
-- #12 open (0 comments, trvkn): Global hotkey for mute/unmute on Windows and macOS
 - #11 open (0 comments, trvkn): Publish downloadable releases
-- #9 open (0 comments, trvkn): Codec comments and README claim things the code doesn't do: no DTX, and FEC isn't adaptive
 - #8 open (0 comments, trvkn): Jitter buffer keeps `finished` from the previous transmission, so reordered packets on a bad link wipe the buffer
 - #7 open (0 comments, trvkn): Overlapping speech gets chopped when one speaker's buffer is catching up
 - #6 open (0 comments, trvkn): Reconnect doesn't happen when the network comes back, it waits for the countdown
-- #4 open (0 comments, trvkn): Client ignores the server's crypt resync request, UDP stays broken until reconnect
-- #3 open (0 comments, trvkn): One UDP recv error drops voice to the TCP tunnel for the rest of the session

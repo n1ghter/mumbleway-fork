@@ -17,9 +17,9 @@
   "12": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Global hotkey for mute/unmute on Windows and macOS",
-   "updated": "2026-11-13T17:47:55Z"
+   "updated": "2026-12-06T12:39:47Z"
   },
   "18": {
    "author": "n1ghter",
@@ -45,9 +45,9 @@
   "21": {
    "author": "n1ghter",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Windows: the server QR code cannot be saved, and the share sheet sometimes fails",
-   "updated": "2026-11-14T22:34:51Z"
+   "updated": "2026-11-30T11:14:49Z"
   },
   "23": {
    "author": "n1ghter",
@@ -73,16 +73,16 @@
   "26": {
    "author": "n1ghter",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Licences: add sonora/WebRTC, drop aes-gcm, clarify store distribution",
-   "updated": "2026-11-14T22:51:34Z"
+   "updated": "2026-12-06T14:26:03Z"
   },
   "27": {
    "author": "n1ghter",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Docs drift: 60 ms in README, privacy.md network list, stale files",
-   "updated": "2026-11-14T22:52:31Z"
+   "updated": "2026-12-06T14:26:03Z"
   },
   "28": {
    "author": "n1ghter",
@@ -94,9 +94,9 @@
   "3": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "One UDP recv error drops voice to the TCP tunnel for the rest of the session",
-   "updated": "2026-11-13T10:08:27Z"
+   "updated": "2026-12-06T16:00:37Z"
   },
   "32": {
    "author": "n1ghter",
@@ -136,9 +136,9 @@
   "4": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Client ignores the server's crypt resync request, UDP stays broken until reconnect",
-   "updated": "2026-11-13T09:47:58Z"
+   "updated": "2026-12-06T16:00:36Z"
   },
   "40": {
    "author": "n1ghter",
@@ -192,9 +192,9 @@
   "9": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Codec comments and README claim things the code doesn't do: no DTX, and FEC isn't adaptive",
-   "updated": "2026-11-13T10:56:25Z"
+   "updated": "2026-12-06T14:26:02Z"
   }
  },
  "prs": {
@@ -217,11 +217,10 @@
     6093983888
    ],
    "head": "3e6eeed",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Answer the server's crypt resync and get UDP back after a socket error (#4, #3)",
-   "updated": "2026-11-29T01:24:33Z"
+   "updated": "2026-12-06T16:00:35Z"
   },
   "15": {
    "branch": "claude/project-thread-s7z5ty-reader",
@@ -319,11 +318,10 @@
     6093984341
    ],
    "head": "a78079c",
-   "mergeable": "clean",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Let a desktop save the server QR code and copy the invite link",
-   "updated": "2026-11-28T19:43:39Z"
+   "updated": "2026-11-30T11:14:48Z"
   },
   "29": {
    "branch": "claude/project-thread-jly6v3-remote-unmute",
@@ -331,28 +329,30 @@
     4724135670,
     4726608892,
     4728542009,
-    6093984465
+    6093984465,
+    7250437729
    ],
    "head": "239fcfb",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "Tighten remote unmute: off by default, muter may undo for 10 min",
-   "updated": "2026-11-29T01:45:55Z"
+   "updated": "2026-11-29T04:05:05Z"
   },
   "30": {
    "branch": "claude/project-thread-js27gt",
    "comment_ids": [
     6093984588,
     7238055151,
-    7244761026
+    7244761026,
+    7250442080
    ],
    "head": "0f1a687",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "Pin Rust and every action, and let Dependabot move them",
-   "updated": "2026-11-29T01:21:52Z"
+   "updated": "2026-11-29T04:05:32Z"
   },
   "31": {
    "branch": "claude/project-thread-kv4q76-short-build-dir",
@@ -419,7 +419,7 @@
     7238055473
    ],
    "head": "b470128",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "Add an Auto voice bitrate and a fixed-rate slider to Settings",
@@ -462,14 +462,24 @@
     4726609256,
     4728543652,
     4729559103,
-    6093984377
+    6093984377,
+    7289471679
    ],
    "head": "0d58e4b",
-   "mergeable": "unstable",
-   "new": [],
+   "mergeable": "dirty",
+   "new": [
+    {
+     "at": "2026-11-30T19:29:12Z",
+     "author": "zavitax",
+     "body": "I found one more ordering case to cover before merging #42. Once `next_burst` is nonempty, `SpeakerBuffer::push` diverts all subsequent packets there. An old-tail packet can still arrive in time for a slot in the active utterance, but it no longer gets into that utterance.\n\nA focused test on this head queued a new zero-sequence burst, then delivered an in-time packet for the old burst whose terminator was still pending. On the next pop the buffer concealed the old slot instead of decoding its packet (one concealed and one decoded instead of zero concealed and two decoded). The existing re-key tests do not interleave an outstanding old-tail packet.\n\nPlease keep still-playable old-tail packets in their original burst when they can be identified, and add a regression covering that interleaving. The overlapping-number case may need an explicit policy where the bursts can't be distinguished from numbering alone.",
+     "id": 7289471679,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
    "state": "open",
    "title": "fix(audio): keep overlapping speech intact during jitter catch-up and reset finished state across utterances",
-   "updated": "2026-11-29T01:24:36Z"
+   "updated": "2026-11-30T19:29:12Z"
   },
   "43": {
    "branch": "fix/crypto-varint-net-hardening",
@@ -551,11 +561,10 @@
     6093983885
    ],
    "head": "5072abd",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "feat(app): add opt-in global hotkeys for Windows and macOS",
-   "updated": "2026-11-29T01:24:38Z"
+   "updated": "2026-12-06T12:39:46Z"
   },
   "47": {
    "branch": "chore/remove-unused-tflite",
@@ -565,7 +574,7 @@
     7238055829
    ],
    "head": "3d39c64",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds",
@@ -580,14 +589,15 @@
     4726609449,
     4728545282,
     4728549009,
-    6093984131
+    6093984131,
+    7250432097
    ],
    "head": "41b633f",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI",
-   "updated": "2026-11-29T01:34:39Z"
+   "updated": "2026-11-29T04:04:32Z"
   },
   "49": {
    "branch": "docs/fix-drift-licences-and-release-gate",
@@ -603,7 +613,7 @@
     7238056001
    ],
    "head": "4e342a0",
-   "mergeable": "unstable",
+   "mergeable": "clean",
    "new": [],
    "state": "open",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
@@ -616,14 +626,15 @@
     4726609682,
     4728545212,
     6093984448,
-    7238056152
+    7238056152,
+    7250433917
    ],
-   "head": "4b5c8ca",
+   "head": "4a3ce18",
    "mergeable": "unstable",
    "new": [],
    "state": "open",
    "title": "fix(session): abort connect promptly and expire talking indicators",
-   "updated": "2026-11-29T01:28:59Z"
+   "updated": "2026-12-06T17:05:46Z"
   },
   "51": {
    "branch": "fix/paydown-speech-gated-refill",
@@ -635,7 +646,7 @@
     6093984593
    ],
    "head": "6944365",
-   "mergeable": "unstable",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
@@ -646,14 +657,25 @@
    "comment_ids": [
     4724135925,
     4728546770,
-    6093984749
+    4729634018,
+    6093984749,
+    7292522300
    ],
    "head": "06d986d",
-   "mergeable": "unstable",
-   "new": [],
+   "mergeable": "dirty",
+   "new": [
+    {
+     "at": "2026-11-30T21:31:14Z",
+     "author": "zavitax",
+     "body": "I tested the exact release APK on a clean Android 35 emulator. The idle app had no MediaSession, Learn acquired one, a real Android media-key event saved the binding and released the session, leaving Settings during Learn released it, and a live local call acquired the session and released it on disconnect.\n\nTwo things to address before merging:\n\n- After learning, Settings says \"Listening for a remote\" while `dumpsys media_session` confirms there is no MumbleWay session. Please make the diagnostic reflect idle vs genuinely listening rather than implying the saved binding owns the idle media keys.\n- Please cover ending the last call while a physical hold-to-talk media button is down, then releasing the button and calling again. Releasing `MediaSession` can remove the path for the key-up; the hold action depends on that event to clear transmit. Please ensure a teardown cannot leave transmit latched. The emulator's synthetic long key press did not enter the real hold path, so I have not claimed that case passed or that a live leak was observed.\n",
+     "id": 7292522300,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
    "state": "open",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
-   "updated": "2026-11-29T01:27:09Z"
+   "updated": "2026-11-30T21:31:14Z"
   },
   "53": {
    "branch": "fix/ios-resume-session-rebuilt",
@@ -663,44 +685,72 @@
     7244778797
    ],
    "head": "079276b",
-   "mergeable": "clean",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "fix(ios): mark sessionRebuilt on audio interruption resume",
-   "updated": "2026-11-28T19:45:10Z"
+   "updated": "2026-12-04T07:39:05Z"
   },
   "55": {
    "branch": "claude/project-thread-op3td3",
    "comment_ids": [
     7244778826,
-    7248794768
+    7248794768,
+    7286359840
    ],
    "head": "583786c",
-   "mergeable": "unstable",
-   "new": [],
+   "mergeable": "clean",
+   "new": [
+    {
+     "at": "2026-11-30T17:28:38Z",
+     "author": "zavitax",
+     "body": "Could you revise the stale-lock recovery in `IdentityLock::acquire` before we merge this? The metadata check and unlink are separate operations. With two starts recovering the same stale lock, one can recreate the lock after the other checked its age, and the other can then unlink that new lock. Both starts can end up writing the identity pair concurrently, which this PR is meant to prevent.\n\nPlease use an OS-held exclusive lock for the lifetime of the read/write transaction. Keep the lock file in place so all processes lock the same file, and let the OS release the lock when its owner exits. `core` declares Rust 1.82, so the implementation should not require newer standard-library file-lock APIs unless we separately decide to change that minimum.\n\nThe focused identity tests passed on Windows. The current stale-lock test uses one recovering start, and the concurrent test starts from an empty directory. Please add coverage for concurrent starts after an abandoned lock, while keeping the existing identity-preservation tests.",
+     "id": 7286359840,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
    "state": "open",
    "title": "Keep the client identity instead of losing it to a bad write",
-   "updated": "2026-11-29T01:27:29Z"
+   "updated": "2026-11-30T17:28:38Z"
   },
   "60": {
    "branch": "fix/mute-lookahead",
    "comment_ids": [],
    "head": "2eeb8f7",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "fix(audio): keep audio captured under mute out of the look-ahead",
-   "updated": "2026-11-29T01:24:30Z"
+   "updated": "2026-12-01T11:27:26Z"
   },
   "61": {
    "branch": "docs/align-docs-licences-lockfiles",
+   "comment_ids": [
+    7291943841
+   ],
+   "head": "2c799ce",
+   "new": [
+    {
+     "at": "2026-11-30T21:07:15Z",
+     "author": "zavitax",
+     "body": "Please regenerate both Cargo lockfiles before we merge this. On the exact staged #61 tree, `cargo test --offline --locked --lib` refuses both `core/Cargo.lock` and `app/rust/Cargo.lock`. The normal build job can regenerate them because it does not use `--locked`, so the green PR run did not catch it.\n\nIn a scratch checkout, `cargo tree --offline --depth 0` changes exactly one dependency edge in each lockfile: `crypto-common` no longer lists `rand_core` after AES-GCM is removed. No versions change. The regenerated app lock passes all 14 library tests with `--locked`.\n\nPlease include the regenerated locks and verify both crates with `--locked` on the updated head.",
+     "id": 7291943841,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
+   "state": "merged",
+   "title": "docs: align docs and licences with code, drop unused aes-gcm",
+   "updated": "2026-12-06T14:26:00Z"
+  },
+  "62": {
+   "branch": "claude/project-thread-wnpxil",
    "comment_ids": [],
-   "head": "967a0e7",
-   "mergeable": "unstable",
+   "head": "70b521b",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
-   "title": "docs: align docs and licences with code, drop unused aes-gcm",
-   "updated": "2026-11-29T01:27:25Z"
+   "title": "Probe a live link at once when the network changes",
+   "updated": "2026-11-29T03:00:49Z"
   }
  }
 }

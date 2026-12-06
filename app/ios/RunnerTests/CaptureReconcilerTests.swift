@@ -12,6 +12,34 @@ import XCTest
 ///
 /// The decision is a pure function now, so these run in milliseconds.
 final class CaptureReconcilerTests: XCTestCase {
+  func testInterruptionKeepsExclusiveAudioUntilTheResumeDecision() {
+    var interruption = CaptureReconciler.Interruption()
+    interruption.begin()
+    XCTAssertTrue(interruption.blocksReconfiguration)
+    let token = interruption.requestResume()
+    XCTAssertTrue(interruption.blocksReconfiguration)
+    XCTAssertEqual(interruption.finishResume(token, wantedActive: true, appWantsAudio: true), .activate)
+    XCTAssertFalse(interruption.blocksReconfiguration)
+  }
+
+  func testIdleGraceDoesNotResumeADisconnectedCall() {
+    var interruption = CaptureReconciler.Interruption()
+    interruption.begin()
+    let token = interruption.requestResume()
+    // The native session still wants audio during the idle grace interval.
+    XCTAssertEqual(interruption.finishResume(token, wantedActive: true, appWantsAudio: false), .inactive)
+    XCTAssertFalse(interruption.blocksReconfiguration)
+  }
+
+  func testLaterInterruptionInvalidatesAnInFlightResume() {
+    var interruption = CaptureReconciler.Interruption()
+    interruption.begin()
+    let token = interruption.requestResume()
+    interruption.begin()
+    XCTAssertEqual(interruption.finishResume(token, wantedActive: true, appWantsAudio: true), .stale)
+    XCTAssertTrue(interruption.blocksReconfiguration)
+  }
+
 
   typealias R = CaptureReconciler
 

@@ -1970,6 +1970,20 @@ pub fn remove_server(server_id: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tells every session the device's network has just changed or come back.
+///
+/// A connected session pings the server at once over TCP and UDP, so a link
+/// that died with the old network is found without waiting for the next
+/// keepalive. It never starts a connection or shortens a reconnect backoff.
+/// Called from the app's connectivity listener.
+pub fn network_available() -> anyhow::Result<()> {
+    let app = app()?;
+    app.rt.block_on(async {
+        app.manager.lock().await.network_available();
+    });
+    Ok(())
+}
+
 /// Mutes or unmutes the local microphone.
 #[frb(sync)]
 pub fn set_microphone_muted(muted: bool) -> anyhow::Result<()> {

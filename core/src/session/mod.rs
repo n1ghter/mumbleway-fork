@@ -39,6 +39,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// hears the drop cue promptly rather than talking into a dead link.
 const SERVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Shortest gap between a network-change probe and the previous ping.
+///
+/// A phone switching between Wi-Fi and cellular can report several changes in
+/// a second; one probe answers all of them.
+const MIN_PROBE_GAP: Duration = Duration::from_secs(1);
+
 /// Cap on how long the Version/Authenticate/ServerSync exchange may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -529,6 +535,9 @@ impl Session {
                     cmd = self.commands.recv() => match cmd {
                         Some(SessionCommand::Disconnect) => break true,
                         Some(SessionCommand::Shutdown) | None => break false,
+                        // This hint is about a live link, not an instruction
+                        // to save and replay during/after a handshake.
+                        Some(SessionCommand::NetworkAvailable) => {}
                         Some(other) => queue_pending_command(&mut self.pending_commands, other),
                     },
                 }
@@ -919,6 +928,9 @@ impl SessionInner {
 
         let mut ping_timer = tokio::time::interval(PING_INTERVAL);
         ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // When a ping last went out, so a burst of network events cannot turn
+        // into a burst of pings. The first tick fires at once and sets it.
+        let mut last_ping = Instant::now();
         let mut health_timer = tokio::time::interval(Duration::from_secs(1));
         health_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1064,36 +1076,29 @@ impl SessionInner {
                             writer.shutdown().await;
                             return Ok(DisconnectReason::UserRequested);
                         }
+                        // The device has just changed or regained its network.
+                        // A link that died with the old network says nothing
+                        // until the next keepalive and then the 15 s silence
+                        // rule, so probe both paths now: a dead socket fails
+                        // the write at once, and a live one answers and keeps
+                        // `last_heard` fresh. No new connection is made here
+                        // and the reconnect backoff is untouched — a server
+                        // bans a client that reconnects too often, so a
+                        // network event must never buy an extra attempt.
+                        Some(SessionCommand::NetworkAvailable) => {
+                            if last_ping.elapsed() >= MIN_PROBE_GAP {
+                                send_ping(writer, udp, state).await?;
+                                last_ping = Instant::now();
+                            }
+                        }
                         Some(c) => self.handle_command(c, state, writer).await?,
                     }
                 }
 
                 // --- keepalive ---------------------------------------------
                 _ = ping_timer.tick() => {
-                    let stats = udp.as_ref().map(|s| s.crypt_stats()).unwrap_or_default();
-                    // Everything the protocol asks for, not only the crypt
-                    // counters. **The server does not measure a client's ping;
-                    // it copies these fields** and hands them to whoever asks
-                    // about this rider, so leaving them out made every
-                    // MumbleWay rider read as 0 ms to everybody — in this
-                    // app's own roster and in the official client alike.
-                    let ping = mumble::Ping {
-                        timestamp: Some(now_millis()),
-                        good: Some(stats.good),
-                        late: Some(stats.late),
-                        lost: Some(stats.lost),
-                        resync: Some(stats.resync),
-                        udp_packets: Some(state.udp_packets),
-                        tcp_packets: Some(state.tcp_packets),
-                        udp_ping_avg: Some(state.udp_ping.mean()),
-                        udp_ping_var: Some(state.udp_ping.variance()),
-                        tcp_ping_avg: Some(state.tcp_ping.mean()),
-                        tcp_ping_var: Some(state.tcp_ping.variance()),
-                    };
-                    writer.send(MessageType::Ping, &ping).await?;
-                    if let Some(s) = udp.as_mut() {
-                        let _ = s.send_ping(now_millis()).await;
-                    }
+                    send_ping(writer, udp, state).await?;
+                    last_ping = Instant::now();
                 }
 
                 // --- liveness ----------------------------------------------
@@ -2512,6 +2517,7 @@ impl SessionInner {
             // Transmission gating happens in the audio engine, not here.
             SessionCommand::SetTransmitting(_)
             | SessionCommand::Connect
+            | SessionCommand::NetworkAvailable
             | SessionCommand::AcceptCertificate
             | SessionCommand::Disconnect
             | SessionCommand::Shutdown => {}
@@ -2671,6 +2677,38 @@ async fn flush_pending_crypt(
                 .await?;
             state.last_nonce_reply = Some(Instant::now());
         }
+    }
+    Ok(())
+}
+
+/// Sends a control-channel `Ping` and, when a voice socket exists, a UDP ping.
+async fn send_ping(
+    writer: &mut ControlWriter,
+    udp: &mut Option<VoiceSocket>,
+    state: &LiveState,
+) -> Result<()> {
+    let stats = udp.as_ref().map(|s| s.crypt_stats()).unwrap_or_default();
+    // Everything the protocol asks for, not only the crypt counters. **The
+    // server does not measure a client's ping; it copies these fields** and
+    // hands them to whoever asks about this rider, so leaving them out made
+    // every MumbleWay rider read as 0 ms to everybody — in this app's own
+    // roster and in the official client alike.
+    let ping = mumble::Ping {
+        timestamp: Some(now_millis()),
+        good: Some(stats.good),
+        late: Some(stats.late),
+        lost: Some(stats.lost),
+        resync: Some(stats.resync),
+        udp_packets: Some(state.udp_packets),
+        tcp_packets: Some(state.tcp_packets),
+        udp_ping_avg: Some(state.udp_ping.mean()),
+        udp_ping_var: Some(state.udp_ping.variance()),
+        tcp_ping_avg: Some(state.tcp_ping.mean()),
+        tcp_ping_var: Some(state.tcp_ping.variance()),
+    };
+    writer.send(MessageType::Ping, &ping).await?;
+    if let Some(s) = udp.as_mut() {
+        let _ = s.send_ping(now_millis()).await;
     }
     Ok(())
 }
@@ -3005,7 +3043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_disconnect_commands_during_connect_are_buffered_and_executed() {
+    async fn network_hints_during_the_handshake_do_not_crowd_out_queued_commands() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let acceptor = test_tls_acceptor();
@@ -3064,7 +3102,11 @@ mod tests {
         }
         accepted_rx.await.unwrap();
 
-        // Buffer a non-disconnect command while connect_and_handshake is stalled.
+        // A live-link hint must not occupy the bounded queue during a stalled
+        // handshake. The ordinary command arriving after the burst still runs.
+        for _ in 0..=MAX_PENDING_COMMANDS {
+            cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        }
         cmd_tx
             .send(SessionCommand::SetSelfMute(true))
             .await
@@ -3480,5 +3522,320 @@ mod tests {
         assert_eq!(second.1, vec![3u8; 20]);
         assert!(second.2);
         assert!(rx.try_recv().is_err());
+    }
+
+    // --- NetworkAvailable --------------------------------------------------
+
+    /// Keeps the engine's ends of an [`AudioBridge`] open for a test.
+    struct AudioKeepAlive {
+        _out_tx: mpsc::Sender<(u64, Vec<u8>, bool)>,
+        _in_rx: mpsc::Receiver<VoicePacket>,
+    }
+
+    fn test_audio() -> (AudioKeepAlive, AudioBridge) {
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (in_tx, in_rx) = mpsc::channel(8);
+        (
+            AudioKeepAlive {
+                _out_tx: out_tx,
+                _in_rx: in_rx,
+            },
+            AudioBridge {
+                outgoing: out_rx,
+                incoming: in_tx,
+            },
+        )
+    }
+
+    /// A backoff long enough that only something cutting it short could start
+    /// a second attempt inside a test.
+    fn test_config(port: u16) -> SessionConfig {
+        SessionConfig {
+            profile: ServerProfile::new("test", "127.0.0.1", port, "rider"),
+            identity: Identity::generate("test").unwrap(),
+            client_name: "MumbleWay Test".into(),
+            app_version: "0.0.0-test".into(),
+            mic_mode_hint: String::new(),
+            backoff: BackoffPolicy {
+                initial: Duration::from_secs(10),
+                later: Duration::from_secs(15),
+                quick_attempts: 5,
+                jitter: Duration::ZERO,
+            },
+        }
+    }
+
+    /// The next connection state reported, if one arrives within `within`.
+    async fn next_state(
+        rx: &mut mpsc::Receiver<SessionEvent>,
+        within: Duration,
+    ) -> std::result::Result<Option<ConnectionState>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(within, async {
+            loop {
+                match rx.recv().await {
+                    Some(SessionEvent::State(s)) => return Some(s),
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        })
+        .await
+    }
+
+    async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut R,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        let mut hdr = [0u8; frame::HEADER_LEN];
+        reader.read_exact(&mut hdr).await?;
+        let parsed = frame::Header::parse(&hdr).map_err(std::io::Error::other)?;
+        let mut body = vec![0u8; parsed.length];
+        if parsed.length > 0 {
+            reader.read_exact(&mut body).await?;
+        }
+        Ok((parsed.msg_type, body))
+    }
+
+    /// A minimal server that completes the handshake and reports every TCP
+    /// and UDP ping it receives, one `()` each.
+    struct FakeServer {
+        port: u16,
+        tcp_pings: mpsc::Receiver<()>,
+        udp_pings: mpsc::Receiver<()>,
+    }
+
+    async fn fake_server() -> FakeServer {
+        let mut bound = None;
+        // Windows sometimes assigns TCP ephemeral ports reserved for UDP.
+        // Pick a loopback port only after both sockets are bound.
+        for port in 15130..15230 {
+            if let Ok(tcp) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                let addr = tcp.local_addr().unwrap();
+                if let Ok(udp) = tokio::net::UdpSocket::bind(addr).await {
+                    bound = Some((tcp, udp, addr));
+                    break;
+                }
+            }
+        }
+        let (listener, server_udp, addr) = bound.expect("bind matching TCP and UDP port");
+
+        let server_id = Identity::generate("127.0.0.1").unwrap();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut server_id.cert_pem.as_bytes())
+            .map(|r| r.unwrap())
+            .collect();
+        let key = rustls_pemfile::private_key(&mut server_id.key_pem.as_bytes())
+            .unwrap()
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let (tcp_tx, tcp_pings) = mpsc::channel(16);
+        let (udp_tx, udp_pings) = mpsc::channel(16);
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = server_udp.recv_from(&mut buf).await {
+                if n > 0 && udp_tx.send(()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let crypt = mumble::CryptSetup {
+                key: Some(prost::bytes::Bytes::from(vec![1u8; 16])),
+                client_nonce: Some(prost::bytes::Bytes::from(vec![2u8; 16])),
+                server_nonce: Some(prost::bytes::Bytes::from(vec![3u8; 16])),
+            };
+            let sync = mumble::ServerSync {
+                session: Some(1),
+                ..Default::default()
+            };
+            let crypt_bytes = frame::encode_proto(MessageType::CryptSetup, &crypt);
+            let sync_bytes = frame::encode_proto(MessageType::ServerSync, &sync);
+            if tls.write_all(&crypt_bytes).await.is_err()
+                || tls.write_all(&sync_bytes).await.is_err()
+                || tls.flush().await.is_err()
+            {
+                return;
+            }
+            while let Ok((msg_type, _)) = read_frame(&mut tls).await {
+                if MessageType::from_u16(msg_type) == Some(MessageType::Ping)
+                    && tcp_tx.send(()).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        FakeServer {
+            port: addr.port(),
+            tcp_pings,
+            udp_pings,
+        }
+    }
+
+    /// Connects a session to `server` and consumes the pings it sends on
+    /// connecting, so that every ping counted afterwards is a new one.
+    async fn connected_session(
+        server: &mut FakeServer,
+    ) -> (
+        mpsc::Sender<SessionCommand>,
+        mpsc::Receiver<SessionEvent>,
+        AudioKeepAlive,
+    ) {
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (keep, audio) = test_audio();
+        tokio::spawn(Session::new(test_config(server.port), ev_tx, cmd_rx, audio).run());
+
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+        loop {
+            match next_state(&mut ev_rx, Duration::from_secs(3)).await {
+                Ok(Some(ConnectionState::Connected)) => break,
+                Ok(Some(_)) => continue,
+                other => panic!("did not reach Connected: {other:?}"),
+            }
+        }
+        // The first keepalive tick fires at once: one TCP ping, and a UDP ping
+        // beside the one sent when the voice socket was bound.
+        let wait = Duration::from_secs(2);
+        assert_eq!(
+            tokio::time::timeout(wait, server.tcp_pings.recv()).await,
+            Ok(Some(())),
+            "expected the first keepalive over TCP"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(wait, server.udp_pings.recv()).await,
+                Ok(Some(())),
+                "expected the first UDP pings"
+            );
+        }
+        (cmd_tx, ev_rx, keep)
+    }
+
+    #[tokio::test]
+    async fn network_change_while_connected_probes_tcp_and_udp_at_once() {
+        let mut server = fake_server().await;
+        let (cmd_tx, _ev, _keep) = connected_session(&mut server).await;
+
+        // Past the probe gap, well short of the 5 s keepalive.
+        tokio::time::sleep(MIN_PROBE_GAP + Duration::from_millis(200)).await;
+        cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+
+        let within = Duration::from_secs(1);
+        assert_eq!(
+            tokio::time::timeout(within, server.tcp_pings.recv()).await,
+            Ok(Some(())),
+            "a network change must ping over TCP at once"
+        );
+        assert_eq!(
+            tokio::time::timeout(within, server.udp_pings.recv()).await,
+            Ok(Some(())),
+            "a network change must ping over UDP at once"
+        );
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_network_changes_sends_one_probe() {
+        let mut server = fake_server().await;
+        let (cmd_tx, _ev, _keep) = connected_session(&mut server).await;
+
+        tokio::time::sleep(MIN_PROBE_GAP + Duration::from_millis(200)).await;
+        for _ in 0..5 {
+            cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        }
+        let within = Duration::from_millis(800);
+        assert_eq!(
+            tokio::time::timeout(within, server.tcp_pings.recv()).await,
+            Ok(Some(()))
+        );
+        assert!(
+            tokio::time::timeout(within, server.tcp_pings.recv())
+                .await
+                .is_err(),
+            "one probe answers a burst; the rest must wait for the keepalive"
+        );
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_network_change_right_after_a_keepalive_adds_no_ping() {
+        // The keepalive that fired on connecting is the probe.
+        let mut server = fake_server().await;
+        let (cmd_tx, _ev, _keep) = connected_session(&mut server).await;
+        cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), server.tcp_pings.recv())
+                .await
+                .is_err(),
+            "a ping that has only just gone out needs no second"
+        );
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_network_change_never_cuts_a_reconnect_backoff_short() {
+        // The server bans a client that reconnects too often (Murmur: 10
+        // connections in 120 s), so a flapping network must not buy attempts.
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (_keep, audio) = test_audio();
+        // Nothing listens on port 1: the attempt fails and the backoff begins.
+        tokio::spawn(Session::new(test_config(1), ev_tx, cmd_rx, audio).run());
+        cmd_tx.send(SessionCommand::Connect).await.unwrap();
+        loop {
+            match next_state(&mut ev_rx, Duration::from_secs(5)).await {
+                Ok(Some(ConnectionState::Reconnecting { .. })) => break,
+                Ok(Some(_)) => continue,
+                other => panic!("never reached the backoff: {other:?}"),
+            }
+        }
+
+        for _ in 0..3 {
+            cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        }
+        assert!(
+            next_state(&mut ev_rx, Duration::from_millis(500))
+                .await
+                .is_err(),
+            "a network change must not start an attempt during the backoff"
+        );
+        // And the session still obeys the rider.
+        cmd_tx.send(SessionCommand::Disconnect).await.unwrap();
+        assert!(matches!(
+            next_state(&mut ev_rx, Duration::from_secs(1)).await,
+            Ok(Some(ConnectionState::Disconnected { .. }))
+        ));
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_network_change_never_connects_an_idle_session() {
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (_keep, audio) = test_audio();
+        tokio::spawn(Session::new(test_config(1), ev_tx, cmd_rx, audio).run());
+        cmd_tx.send(SessionCommand::NetworkAvailable).await.unwrap();
+        assert!(
+            next_state(&mut ev_rx, Duration::from_millis(300))
+                .await
+                .is_err(),
+            "an idle session must stay idle"
+        );
+        cmd_tx.send(SessionCommand::Shutdown).await.unwrap();
     }
 }

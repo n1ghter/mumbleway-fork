@@ -316,6 +316,15 @@ Future<void> setSelfDeaf({required String serverId, required bool deaf}) =>
 Future<void> removeServer({required String serverId}) =>
     RustLib.instance.api.crateApiMumblewayRemoveServer(serverId: serverId);
 
+/// Tells every session the device's network has just changed or come back.
+///
+/// A connected session pings the server at once over TCP and UDP, so a link
+/// that died with the old network is found without waiting for the next
+/// keepalive. It never starts a connection or shortens a reconnect backoff.
+/// Called from the app's connectivity listener.
+Future<void> networkAvailable() =>
+    RustLib.instance.api.crateApiMumblewayNetworkAvailable();
+
 /// Mutes or unmutes the local microphone.
 void setMicrophoneMuted({required bool muted}) =>
     RustLib.instance.api.crateApiMumblewaySetMicrophoneMuted(muted: muted);

@@ -300,7 +300,7 @@
     7238055006
    ],
    "head": "fb3eeb3",
-   "mergeable": "unknown",
+   "mergeable": "unstable",
    "new": [],
    "state": "open",
    "title": "Put the call back on a Bluetooth headset that comes back",
@@ -330,14 +330,23 @@
     4726608892,
     4728542009,
     6093984465,
-    7250437729
+    7250437729,
+    7475125381
    ],
    "head": "239fcfb",
-   "mergeable": "unknown",
-   "new": [],
-   "state": "open",
+   "new": [
+    {
+     "at": "2026-12-07T07:33:43Z",
+     "author": "zavitax",
+     "body": "Thanks for the work on the mute guard. I'm declining this change to the default because remote unmute is intentional for hands-free group rides. A rider can accidentally mute their own mic, put the phone in a pocket, and then be unable to reach it safely while riding. A teammate needs to be able to restore that rider's mic without the rider handling the phone. The proposed same-muter undo doesn't cover an accidental self-mute.\r\n\r\nA clearer approach would be to ask on first startup what the app is primarily for (motorcycling, gaming, travel, work, or something else) and offer a preset with defaults appropriate to that use, including remote unmute. That would make the choice explicit while still allowing riders to change individual settings. It's a separate onboarding and presets feature, not a change to this PR.",
+     "id": 7475125381,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
+   "state": "closed",
    "title": "Tighten remote unmute: off by default, muter may undo for 10 min",
-   "updated": "2026-11-29T04:05:05Z"
+   "updated": "2026-12-07T07:33:43Z"
   },
   "30": {
    "branch": "claude/project-thread-js27gt",
@@ -348,7 +357,7 @@
     7250442080
    ],
    "head": "0f1a687",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "Pin Rust and every action, and let Dependabot move them",
@@ -419,7 +428,7 @@
     7238055473
    ],
    "head": "b470128",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "Add an Auto voice bitrate and a fixed-rate slider to Settings",
@@ -564,7 +573,7 @@
     7238055829
    ],
    "head": "3d39c64",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds",
@@ -583,7 +592,7 @@
     7250432097
    ],
    "head": "41b633f",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI",
@@ -603,7 +612,7 @@
     7238056001
    ],
    "head": "4e342a0",
-   "mergeable": "unknown",
+   "mergeable": "clean",
    "new": [],
    "state": "open",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
@@ -635,7 +644,7 @@
     6093984593
    ],
    "head": "6944365",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
@@ -651,7 +660,7 @@
     7292522300
    ],
    "head": "06d986d",
-   "mergeable": "unknown",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
@@ -678,7 +687,7 @@
     7286359840
    ],
    "head": "583786c",
-   "mergeable": "unknown",
+   "mergeable": "clean",
    "new": [],
    "state": "open",
    "title": "Keep the client identity instead of losing it to a bad write",

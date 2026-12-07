@@ -3,21 +3,21 @@
 | PR | state | merge | head | branch | title |
 |---|---|---|---|---|---|
 | #61 | merged |  | 2c799ce | `docs/align-docs-licences-lockfiles` | docs: align docs and licences with code, drop unused aes-gcm |
-| #55 | open | unknown | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
-| #52 | open | unknown | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
-| #51 | open | unknown | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
-| #49 | open | unknown | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
-| #48 | open | unknown | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
-| #47 | open | unknown | 3d39c64 | `chore/remove-unused-tflite` | chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds |
+| #55 | open | clean | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
+| #52 | open | dirty | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
+| #51 | open | dirty | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
+| #49 | open | clean | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
+| #48 | open | dirty | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
+| #47 | open | dirty | 3d39c64 | `chore/remove-unused-tflite` | chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds |
 | #44 | merged |  | 08bfcdb | `fix/audio-paydown-rt-cpal` | fix(audio): reuse dehiss scratch buffers, drop idle preview & sync cpal docs |
 | #43 | merged |  | 1817008 | `fix/crypto-varint-net-hardening` | fix(core): harden OCB2 replay history, ResyncGuard, varints, UDP pings & proxy URLs |
 | #38 | merged |  | e44c8c6 | `claude/project-thread-8u68tw-overlay-nag` | Ask for the overlay permission at most once at launch |
-| #36 | open | unknown | b470128 | `claude/project-thread-dechr1` | Add an Auto voice bitrate and a fixed-rate slider to Settings |
+| #36 | open | dirty | b470128 | `claude/project-thread-dechr1` | Add an Auto voice bitrate and a fixed-rate slider to Settings |
 | #33 | merged |  | 875af73 | `claude/project-thread-kv4q76-nick-hint` | feat(app): say when the suggested username was made up |
 | #31 | merged |  | 6301bb8 | `claude/project-thread-kv4q76-short-build-dir` | fix(windows): build the Rust library from a short target dir |
-| #30 | open | unknown | 0f1a687 | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
-| #29 | open | unknown | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
-| #19 | open | unknown | fb3eeb3 | `fix/bt-headset-reclaim` | Put the call back on a Bluetooth headset that comes back |
+| #30 | open | dirty | 0f1a687 | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
+| #29 | closed |  | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
+| #19 | open | unstable | fb3eeb3 | `fix/bt-headset-reclaim` | Put the call back on a Bluetooth headset that comes back |
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
 
@@ -42,6 +42,12 @@ A network-return hint is useful, and the debounce/cooldown are good safeguards. 
 I'm closing this one, since it opens the door to another more serious issue: mumble servers can treat reconnection attempts spaced less than 10 seconds apart as hammering, and ban the connection for a relatively long period from an IP address.
 
 10 seconds retry cooldown is a small price to pay to avoid being banned for 60.
+
+### #29 comment  by zavitax at 2026-12-07T07:33:43Z
+
+Thanks for the work on the mute guard. I'm declining this change to the default because remote unmute is intentional for hands-free group rides. A rider can accidentally mute their own mic, put the phone in a pocket, and then be unable to reach it safely while riding. A teammate needs to be able to restore that rider's mic without the rider handling the phone. The proposed same-muter undo doesn't cover an accidental self-mute.
+
+A clearer approach would be to ask on first startup what the app is primarily for (motorcycling, gaming, travel, work, or something else) and offer a preset with defaults appropriate to that use, including remote unmute. That would make the choice explicit while still allowing riders to change individual settings. It's a separate onboarding and presets feature, not a change to this PR.
 
 ### #31 review COMMENTED by zavitax at 2026-11-27T22:34:10Z
 

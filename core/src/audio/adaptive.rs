@@ -369,6 +369,7 @@ impl MultiLinkTracker {
 #[derive(Debug, Clone)]
 pub struct AutoBitrate {
     rung: usize,
+    tunnelled: bool,
     clean_since: Option<Instant>,
     /// When the last clean loss figure arrived. A clean run only counts while
     /// figures keep coming: a gap longer than [`LINK_FRESH`] starts it again.
@@ -380,6 +381,7 @@ impl Default for AutoBitrate {
     fn default() -> Self {
         Self {
             rung: rung_of(AUTO_START_BPS),
+            tunnelled: false,
             clean_since: None,
             last_clean: None,
             last_down: None,
@@ -394,20 +396,36 @@ fn rung_of(bps: u32) -> usize {
 impl AutoBitrate {
     /// The rate "Auto" currently wants, before any server cap.
     pub fn bps(&self) -> u32 {
-        AUTO_RUNGS[self.rung]
+        let bps = AUTO_RUNGS[self.rung];
+        if self.tunnelled {
+            bps.min(TUNNELLED_CEILING_BPS)
+        } else {
+            bps
+        }
+    }
+
+    /// Remembers the ceiling even when Fixed is selected.
+    pub(super) fn note_transport(&mut self, now: Instant, tunnelled: bool) {
+        self.tunnelled = tunnelled;
+        if tunnelled {
+            // Every session starts on TCP while it proves UDP. On a clean
+            // link the first pong must lift the temporary cap, not leave the
+            // rider at 24 kbit/s until another full clean interval. After a
+            // real fallback, don't resume at a learned high rate either:
+            // start at most at the initial setting and earn the climb again.
+            let restart = rung_of(AUTO_START_BPS);
+            if self.rung > restart {
+                self.rung = restart;
+                self.last_down = Some(now);
+            }
+            self.clean_since = None;
+        }
     }
 
     /// Takes new evidence and returns the rate to use from now on.
     pub fn update(&mut self, now: Instant, link: LinkReport) -> u32 {
+        self.note_transport(now, link.tunnelled);
         if link.tunnelled {
-            // A ceiling rather than a step: over TCP there is no loss figure
-            // to wait for, and the old default is the known quantity.
-            let ceiling = rung_of(TUNNELLED_CEILING_BPS);
-            if self.rung > ceiling {
-                self.rung = ceiling;
-                self.last_down = Some(now);
-            }
-            self.clean_since = None;
             return self.bps();
         }
 
@@ -589,6 +607,20 @@ mod tests {
     }
 
     #[test]
+    fn startup_tcp_ceiling_does_not_cost_an_extra_udp_climb() {
+        let t0 = Instant::now();
+        let mut a = AutoBitrate::default();
+        let tcp = LinkReport {
+            tunnelled: true,
+            ..LinkReport::default()
+        };
+        assert_eq!(a.update(t0, tcp), TUNNELLED_CEILING_BPS);
+        assert_eq!(a.bps(), TUNNELLED_CEILING_BPS);
+        // The first verified UDP pong arrives before any sampled voice loss.
+        assert_eq!(a.update(at(t0, 1), LinkReport::default()), AUTO_START_BPS);
+    }
+
+    #[test]
     fn tunnelling_caps_the_rate_and_stops_the_climb() {
         let t0 = Instant::now();
         let mut a = AutoBitrate::default();
@@ -604,6 +636,11 @@ mod tests {
         for i in 41..=80 {
             assert_eq!(a.update(at(t0, 5 * i), tcp), 24_000);
         }
+        assert_eq!(
+            a.update(at(t0, 405), LinkReport::default()),
+            AUTO_START_BPS,
+            "UDP returns at the starting rate, not the learned high rate"
+        );
     }
 
     #[test]

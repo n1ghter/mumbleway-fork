@@ -6,6 +6,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart'
     show kIsWeb, listEquals, visibleForTesting;
 import 'dart:typed_data' show Uint8List, Uint32List;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter/widgets.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +23,7 @@ import '../services/cloud_sync.dart';
 import '../services/device_identity.dart';
 import '../services/engine_log.dart';
 import '../services/overlay.dart';
+import '../services/network_watch.dart';
 import '../services/power.dart';
 import '../services/proxy.dart';
 import '../services/server_proxy.dart';
@@ -662,6 +664,7 @@ class AppState extends ChangeNotifier {
 
   StreamSubscription<AppEvent>? _events;
   Timer? _pingTimer;
+  NetworkWatch? _network;
 
   bool _ready = false;
   String? _startupError;
@@ -1158,9 +1161,36 @@ class AppState extends ChangeNotifier {
         return;
       }
       // A call or a Siri request takes the session away and does not give it
-      // back. The platform side reactivates it; the meters need to know the
-      // levels they are showing went stale in the meantime.
-      AudioSessionBridge.instance.onResumed = () {
+      // back. The platform side reactivates it; the engine reopens streams
+      // stopped during the interruption when the session was rebuilt, and the
+      // meters need to know the levels they are showing went stale in the
+      // meantime.
+      AudioSessionBridge.instance.onInterruptionBegan = () {
+        _platformAudioInterrupted = true;
+        try {
+          setPlatformAudioInterrupted(interrupted: true);
+        } catch (_) {}
+      };
+      AudioSessionBridge.instance.shouldResumeInterruptedAudio = () {
+        if (_audioActive && _audioNeeded) return true;
+        if (_audioActive) {
+          _audioRelease?.cancel();
+          _audioRelease = null;
+          _releaseAudioSoon(immediately: true);
+        }
+        return false;
+      };
+      AudioSessionBridge.instance.onResumed = (sessionRebuilt) {
+        if (sessionRebuilt) {
+          try {
+            if (_platformAudioInterrupted) {
+              _platformAudioInterrupted = false;
+              setPlatformAudioInterrupted(interrupted: false);
+            } else {
+              audioSessionRebuilt();
+            }
+          } catch (_) {}
+        }
         for (final rt in runtimes.values) {
           rt.speakerLevels.clear();
         }
@@ -1236,6 +1266,18 @@ class AppState extends ChangeNotifier {
           notifyListeners();
         },
       );
+
+      // A network change makes every connected session ping its server at
+      // once, so a link that died with the old network is noticed in a
+      // round trip rather than at the next keepalive. Never a connection:
+      // reconnecting sessions ignore it.
+      _network = NetworkWatch(
+        onAvailable: () {
+          networkAvailable().catchError((Object _) {
+            // No engine: nothing is connected to probe either.
+          });
+        },
+      )..start();
 
       // Resolve the proxy once at startup; createClient() uses the cached
       // result, so no request pays for a subprocess.
@@ -2265,8 +2307,8 @@ class AppState extends ChangeNotifier {
       // never sends to a server, so sharing this does not put the invitation
       // in anybody's access log. `buildInviteLink` is still there for the QR
       // code and for anything expecting what the official client registers.
-      final link = await buildInviteWebLink(
-        config: s.toConfig(proxyChain: sharedProxy(s)),
+      final link = await _inviteWebLink(
+        s,
         channel: channel,
         includePassword: includePassword,
       );
@@ -2278,6 +2320,42 @@ class AppState extends ChangeNotifier {
       return 'Could not share: $e';
     }
   }
+
+  /// Puts the same invitation [shareInviteLink] would send on the clipboard.
+  ///
+  /// For a desktop, where the system share sheet is the least reliable way to
+  /// get text into another window: on Windows it lists only the apps that have
+  /// registered as share targets, has no "copy" of its own, and can fail to
+  /// open at all — and it reports nothing back, so the app cannot tell that it
+  /// did. Pasting is what somebody at a keyboard was going to do anyway.
+  Future<String?> copyInviteLink(
+    SavedServer s, {
+    String? channel,
+    bool includePassword = false,
+  }) async {
+    try {
+      final link = await _inviteWebLink(
+        s,
+        channel: channel,
+        includePassword: includePassword,
+      );
+      await Clipboard.setData(ClipboardData(text: link));
+      return null;
+    } catch (e) {
+      return 'Could not copy: $e';
+    }
+  }
+
+  /// The https invitation both of the above hand out.
+  Future<String> _inviteWebLink(
+    SavedServer s, {
+    String? channel,
+    required bool includePassword,
+  }) => buildInviteWebLink(
+    config: s.toConfig(proxyChain: sharedProxy(s)),
+    channel: channel,
+    includePassword: includePassword,
+  );
 
   /// Shares an invite for [s] as a profile file.
   Future<String?> shareInviteFile(
@@ -2445,6 +2523,8 @@ class AppState extends ChangeNotifier {
     scheduleMicrotask(() => unawaited(_reconcileCapture()));
   }
 
+  bool _platformAudioInterrupted = false;
+
   Future<String?> _acquireAudio() async {
     _audioRelease?.cancel();
     _audioRelease = null;
@@ -2550,6 +2630,12 @@ class AppState extends ChangeNotifier {
     _capturing = !onDemand;
 
     try {
+      // A successful explicit activation may follow an interruption that
+      // ended with no call left to resume. Clear the held engine before open.
+      if (_platformAudioInterrupted) {
+        _platformAudioInterrupted = false;
+        setPlatformAudioInterrupted(interrupted: false);
+      }
       await startAudio(capture: _capturing);
     } catch (e) {
       // Never leave the session live with no engine behind it: that is the
@@ -2577,9 +2663,9 @@ class AppState extends ChangeNotifier {
   }
 
   /// Closes the devices once nothing has wanted them for a while.
-  void _releaseAudioSoon() {
+  void _releaseAudioSoon({bool immediately = false}) {
     if (!_audioActive || _audioRelease != null) return;
-    _audioRelease = Timer(_audioIdleGrace, () async {
+    _audioRelease = Timer(immediately ? Duration.zero : _audioIdleGrace, () async {
       _audioRelease = null;
       // Re-checked rather than assumed: ten seconds is long enough for a
       // reconnect to land, and closing the devices under a live call would be
@@ -2935,8 +3021,7 @@ class AppState extends ChangeNotifier {
   ///
   /// The panel counts this down, which is the one part of pocket mode a rider
   /// cannot hear: the two falling tones say it *has* closed, and this says it
-  /// is about to. Full again whenever anybody speaks, which is what makes the
-  /// bar refill rather than drift.
+  /// is about to. It refills when the rider speaks or holds transmit.
   int get captureIdleLeft =>
       (captureIdleSeconds - _quietSeconds).clamp(0, captureIdleSeconds);
 
@@ -2982,12 +3067,10 @@ class AppState extends ChangeNotifier {
 
   /// One second gone. Count it, or start the count again.
   void _captureIdleTick() {
-    // Reluctant on purpose. Each transition renegotiates an SCO link, which
-    // is a second or two and audible in the helmet, so flapping through a
-    // conversation would be worse than staying narrowband for all of it —
-    // which is also why somebody else talking holds it open. A rider
-    // listening to an answer is in the middle of a conversation.
-    if (_voiceSinceTick || _transmitting || _anyoneSpeaking) {
+    // Only local speech or an explicit transmit hold extends capture. The
+    // speaker meters include every incoming sound, even a short beep; playback
+    // should not keep the rider's microphone open.
+    if (_voiceSinceTick || _transmitting) {
       _voiceSinceTick = false;
       _quietSeconds = 0;
       return;
@@ -3002,10 +3085,6 @@ class AppState extends ChangeNotifier {
     _riderWantsMic = false;
     unawaited(_reconcileCapture());
   }
-
-  /// Whether anybody is being heard right now, on any server.
-  bool get _anyoneSpeaking =>
-      runtimes.values.any((rt) => rt.speakerLevels.isNotEmpty);
 
   /// Whether a diagnostic recording is running.
   ///
@@ -4555,8 +4634,14 @@ class AppState extends ChangeNotifier {
 
   /// Waits for the next button press and binds it to [action].
   void learnButton(ButtonAction action, void Function(ButtonBinding) onBound) {
-    buttons.learnNext((keyId, label) async {
-      final binding = ButtonBinding(keyId: keyId, action: action, label: label);
+    buttons.learnNextWithModifiers((keyId, label, modifiers) async {
+      final binding = ButtonBinding(
+        keyId: keyId,
+        action: action,
+        label: label,
+        modifiers: modifiers,
+        global: false,
+      );
       buttons.addBinding(binding);
       await _persistBindings();
       notifyListeners();
@@ -4570,8 +4655,18 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> removeButtonBinding(int keyId) async {
-    buttons.removeBinding(keyId);
+  Future<void> removeButtonBinding(int keyId, {int modifiers = 0}) async {
+    buttons.removeBinding(keyId, modifiers: modifiers);
+    await _persistBindings();
+    notifyListeners();
+  }
+
+  Future<void> setButtonBindingGlobal(
+    int keyId,
+    int modifiers,
+    bool global,
+  ) async {
+    if (!buttons.setBindingGlobal(keyId, modifiers, global)) return;
     await _persistBindings();
     notifyListeners();
   }
@@ -5822,6 +5917,7 @@ class AppState extends ChangeNotifier {
     _audioRelease?.cancel();
     _lifecycle?.dispose();
     _events?.cancel();
+    _network?.dispose();
     _meters.dispose();
     _remoteMutes.close();
     _suggestions.close();

@@ -2021,6 +2021,20 @@ pub fn remove_server(server_id: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tells every session the device's network has just changed or come back.
+///
+/// A connected session pings the server at once over TCP and UDP, so a link
+/// that died with the old network is found without waiting for the next
+/// keepalive. It never starts a connection or shortens a reconnect backoff.
+/// Called from the app's connectivity listener.
+pub fn network_available() -> anyhow::Result<()> {
+    let app = app()?;
+    app.rt.block_on(async {
+        app.manager.lock().await.network_available();
+    });
+    Ok(())
+}
+
 /// Mutes or unmutes the local microphone.
 #[frb(sync)]
 pub fn set_microphone_muted(muted: bool) -> anyhow::Result<()> {
@@ -3211,7 +3225,6 @@ pub fn diagnostic_recording_state() -> UiRecordingState {
     }
 }
 
-
 /// Switches tap detection on or off, and sets how many taps the gesture takes.
 ///
 /// Separate from the recording, deliberately: the motion track is written
@@ -3653,6 +3666,14 @@ pub fn note_session_event(message: String) -> anyhow::Result<()> {
 #[frb(sync)]
 pub fn audio_session_rebuilt() -> anyhow::Result<()> {
     app()?.shared.request_reopen();
+    Ok(())
+}
+
+/// iOS has yielded its audio session. Keep the requested capture mode but
+/// hold off on device recovery until the session is available again.
+#[frb(sync)]
+pub fn set_platform_audio_interrupted(interrupted: bool) -> anyhow::Result<()> {
+    app()?.shared.set_platform_audio_interrupted(interrupted);
     Ok(())
 }
 

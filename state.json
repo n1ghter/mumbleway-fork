@@ -178,16 +178,16 @@
   "7": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Overlapping speech gets chopped when one speaker's buffer is catching up",
-   "updated": "2026-11-13T10:05:19Z"
+   "updated": "2026-12-06T20:56:47Z"
   },
   "8": {
    "author": "trvkn",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Jitter buffer keeps `finished` from the previous transmission, so reordered packets on a bad link wipe the buffer",
-   "updated": "2026-11-13T10:26:29Z"
+   "updated": "2026-12-06T20:56:47Z"
   },
   "9": {
    "author": "trvkn",
@@ -300,7 +300,7 @@
     7238055006
    ],
    "head": "fb3eeb3",
-   "mergeable": "unstable",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "Put the call back on a Bluetooth headset that comes back",
@@ -333,7 +333,7 @@
     7250437729
    ],
    "head": "239fcfb",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "Tighten remote unmute: off by default, muter may undo for 10 min",
@@ -348,7 +348,7 @@
     7250442080
    ],
    "head": "0f1a687",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "Pin Rust and every action, and let Dependabot move them",
@@ -419,7 +419,7 @@
     7238055473
    ],
    "head": "b470128",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "Add an Auto voice bitrate and a fixed-rate slider to Settings",
@@ -465,21 +465,11 @@
     6093984377,
     7289471679
    ],
-   "head": "0d58e4b",
-   "mergeable": "dirty",
-   "new": [
-    {
-     "at": "2026-11-30T19:29:12Z",
-     "author": "zavitax",
-     "body": "I found one more ordering case to cover before merging #42. Once `next_burst` is nonempty, `SpeakerBuffer::push` diverts all subsequent packets there. An old-tail packet can still arrive in time for a slot in the active utterance, but it no longer gets into that utterance.\n\nA focused test on this head queued a new zero-sequence burst, then delivered an in-time packet for the old burst whose terminator was still pending. On the next pop the buffer concealed the old slot instead of decoding its packet (one concealed and one decoded instead of zero concealed and two decoded). The existing re-key tests do not interleave an outstanding old-tail packet.\n\nPlease keep still-playable old-tail packets in their original burst when they can be identified, and add a regression covering that interleaving. The overlapping-number case may need an explicit policy where the bursts can't be distinguished from numbering alone.",
-     "id": 7289471679,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
-   "state": "open",
+   "head": "6f4c038",
+   "new": [],
+   "state": "merged",
    "title": "fix(audio): keep overlapping speech intact during jitter catch-up and reset finished state across utterances",
-   "updated": "2026-11-30T19:29:12Z"
+   "updated": "2026-12-06T20:56:46Z"
   },
   "43": {
    "branch": "fix/crypto-varint-net-hardening",
@@ -574,7 +564,7 @@
     7238055829
    ],
    "head": "3d39c64",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds",
@@ -593,7 +583,7 @@
     7250432097
    ],
    "head": "41b633f",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI",
@@ -613,7 +603,7 @@
     7238056001
    ],
    "head": "4e342a0",
-   "mergeable": "clean",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
@@ -630,11 +620,10 @@
     7250433917
    ],
    "head": "4a3ce18",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "fix(session): abort connect promptly and expire talking indicators",
-   "updated": "2026-12-06T17:05:46Z"
+   "updated": "2026-12-06T19:06:38Z"
   },
   "51": {
    "branch": "fix/paydown-speech-gated-refill",
@@ -646,7 +635,7 @@
     6093984593
    ],
    "head": "6944365",
-   "mergeable": "dirty",
+   "mergeable": "unknown",
    "new": [],
    "state": "open",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
@@ -662,17 +651,8 @@
     7292522300
    ],
    "head": "06d986d",
-   "mergeable": "dirty",
-   "new": [
-    {
-     "at": "2026-11-30T21:31:14Z",
-     "author": "zavitax",
-     "body": "I tested the exact release APK on a clean Android 35 emulator. The idle app had no MediaSession, Learn acquired one, a real Android media-key event saved the binding and released the session, leaving Settings during Learn released it, and a live local call acquired the session and released it on disconnect.\n\nTwo things to address before merging:\n\n- After learning, Settings says \"Listening for a remote\" while `dumpsys media_session` confirms there is no MumbleWay session. Please make the diagnostic reflect idle vs genuinely listening rather than implying the saved binding owns the idle media keys.\n- Please cover ending the last call while a physical hold-to-talk media button is down, then releasing the button and calling again. Releasing `MediaSession` can remove the path for the key-up; the hold action depends on that event to clear transmit. Please ensure a teardown cannot leave transmit latched. The emulator's synthetic long key press did not enter the real hold path, so I have not claimed that case passed or that a live leak was observed.\n",
-     "id": 7292522300,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
+   "mergeable": "unknown",
+   "new": [],
    "state": "open",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
    "updated": "2026-11-30T21:31:14Z"
@@ -698,17 +678,8 @@
     7286359840
    ],
    "head": "583786c",
-   "mergeable": "clean",
-   "new": [
-    {
-     "at": "2026-11-30T17:28:38Z",
-     "author": "zavitax",
-     "body": "Could you revise the stale-lock recovery in `IdentityLock::acquire` before we merge this? The metadata check and unlink are separate operations. With two starts recovering the same stale lock, one can recreate the lock after the other checked its age, and the other can then unlink that new lock. Both starts can end up writing the identity pair concurrently, which this PR is meant to prevent.\n\nPlease use an OS-held exclusive lock for the lifetime of the read/write transaction. Keep the lock file in place so all processes lock the same file, and let the OS release the lock when its owner exits. `core` declares Rust 1.82, so the implementation should not require newer standard-library file-lock APIs unless we separately decide to change that minimum.\n\nThe focused identity tests passed on Windows. The current stale-lock test uses one recovering start, and the concurrent test starts from an empty directory. Please add coverage for concurrent starts after an abandoned lock, while keeping the existing identity-preservation tests.",
-     "id": 7286359840,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
+   "mergeable": "unknown",
+   "new": [],
    "state": "open",
    "title": "Keep the client identity instead of losing it to a bad write",
    "updated": "2026-11-30T17:28:38Z"
@@ -745,12 +716,11 @@
   "62": {
    "branch": "claude/project-thread-wnpxil",
    "comment_ids": [],
-   "head": "70b521b",
-   "mergeable": "dirty",
+   "head": "86b0d06",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Probe a live link at once when the network changes",
-   "updated": "2026-11-29T03:00:49Z"
+   "updated": "2026-12-06T22:46:30Z"
   }
  }
 }

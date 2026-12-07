@@ -115,9 +115,9 @@
   "35": {
    "author": "n1ghter",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Voice bitrate setting: Auto that follows the link, or a fixed rate",
-   "updated": "2026-11-15T17:21:23Z"
+   "updated": "2026-12-07T11:12:00Z"
   },
   "37": {
    "author": "n1ghter",
@@ -427,12 +427,11 @@
     6093984105,
     7238055473
    ],
-   "head": "b470128",
-   "mergeable": "dirty",
+   "head": "8eb8e4a",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Add an Auto voice bitrate and a fixed-rate slider to Settings",
-   "updated": "2026-11-29T01:24:34Z"
+   "updated": "2026-12-07T11:11:59Z"
   },
   "38": {
    "branch": "claude/project-thread-8u68tw-overlay-nag",
@@ -573,11 +572,10 @@
     7238055829
    ],
    "head": "3d39c64",
-   "mergeable": "dirty",
    "new": [],
-   "state": "open",
+   "state": "closed",
    "title": "chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds",
-   "updated": "2026-11-28T10:41:12Z"
+   "updated": "2026-12-07T21:11:36Z"
   },
   "48": {
    "branch": "fix/secure-password-storage",
@@ -589,14 +587,23 @@
     4728545282,
     4728549009,
     6093984131,
-    7250432097
+    7250432097,
+    7483974853
    ],
    "head": "41b633f",
-   "mergeable": "dirty",
-   "new": [],
-   "state": "open",
+   "new": [
+    {
+     "at": "2026-12-07T13:45:33Z",
+     "author": "zavitax",
+     "body": "Thanks for working through the migration and failure cases. I'm declining this as a mandatory migration for now. Moving existing server and proxy passwords to a new store adds upgrade and recovery risk for riders with working logins. On modern OSes the existing per-user or app-private storage is already reasonably protected against other local users by default permissions. A dedicated credential store adds protection, but that gain does not justify forcing the migration on every existing installation.\r\n\r\nIf we revisit this, it should be an opt-in feature. Riders who choose it should be told how it affects backup and device moves; everyone else should be able to keep their existing credentials and behavior unchanged.",
+     "id": 7483974853,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
+   "state": "closed",
    "title": "fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI",
-   "updated": "2026-11-29T04:04:32Z"
+   "updated": "2026-12-07T13:45:34Z"
   },
   "49": {
    "branch": "docs/fix-drift-licences-and-release-gate",

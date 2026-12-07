@@ -7,12 +7,10 @@
 | #52 | open | dirty | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
 | #51 | open | dirty | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
 | #49 | open | clean | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
-| #48 | open | dirty | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
-| #47 | open | dirty | 3d39c64 | `chore/remove-unused-tflite` | chore(app): remove unused TFLite / YAMNet plugin, binaries, and build workarounds |
+| #48 | closed |  | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
 | #44 | merged |  | 08bfcdb | `fix/audio-paydown-rt-cpal` | fix(audio): reuse dehiss scratch buffers, drop idle preview & sync cpal docs |
 | #43 | merged |  | 1817008 | `fix/crypto-varint-net-hardening` | fix(core): harden OCB2 replay history, ResyncGuard, varints, UDP pings & proxy URLs |
 | #38 | merged |  | e44c8c6 | `claude/project-thread-8u68tw-overlay-nag` | Ask for the overlay permission at most once at launch |
-| #36 | open | dirty | b470128 | `claude/project-thread-dechr1` | Add an Auto voice bitrate and a fixed-rate slider to Settings |
 | #33 | merged |  | 875af73 | `claude/project-thread-kv4q76-nick-hint` | feat(app): say when the suggested username was made up |
 | #31 | merged |  | 6301bb8 | `claude/project-thread-kv4q76-short-build-dir` | fix(windows): build the Rust library from a short target dir |
 | #30 | open | dirty | 0f1a687 | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
@@ -21,7 +19,7 @@
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
 
-Closed/merged: #13, #14, #17, #22, #42, #45, #46, #50, #53, #60, #62
+Closed/merged: #13, #14, #17, #22, #36, #42, #45, #46, #47, #50, #53, #60, #62
 
 ## New comments since previous snapshot
 
@@ -85,6 +83,12 @@ Confirmed the same-key resync now retains history. The new test covers both reje
 
 The scratch-buffer reuse is a straightforward real-time win, and retiring the idle preview worker fixes retained resources. No functional blocker found. Please exercise pause/resume and seeking around the idle boundary and keep the test additions when resolving the overlap with #42.
 
+### #48 comment  by zavitax at 2026-12-07T13:45:33Z
+
+Thanks for working through the migration and failure cases. I'm declining this as a mandatory migration for now. Moving existing server and proxy passwords to a new store adds upgrade and recovery risk for riders with working logins. On modern OSes the existing per-user or app-private storage is already reasonably protected against other local users by default permissions. A dedicated credential store adds protection, but that gain does not justify forcing the migration on every existing installation.
+
+If we revisit this, it should be an opt-in feature. Riders who choose it should be told how it affects backup and device moves; everyone else should be able to keep their existing credentials and behavior unchanged.
+
 ### #61 comment  by zavitax at 2026-11-30T21:07:15Z
 
 Please regenerate both Cargo lockfiles before we merge this. On the exact staged #61 tree, `cargo test --offline --locked --lib` refuses both `core/Cargo.lock` and `app/rust/Cargo.lock`. The normal build job can regenerate them because it does not use `--locked`, so the green PR run did not catch it.
@@ -98,7 +102,6 @@ Please include the regenerated locks and verify both crates with `--locked` on t
 - #54 open (0 comments, n1ghter): Client identity can be lost or lock out every connection after a bad write
 - #41 open (0 comments, n1ghter): app/ffi: prune closed outgoing senders, scope Android MediaSession & propagate iOS sessionRebuilt
 - #40 open (0 comments, n1ghter): audio: reuse dehiss scratch buffers, drop idle preview chain, sync cpal docs & gate Paydown refill
-- #35 open (0 comments, n1ghter): Voice bitrate setting: Auto that follows the link, or a fixed rate
 - #28 open (0 comments, n1ghter): Tagged release claims all stores even when some uploads failed
 - #25 open (0 comments, n1ghter): Remove the unused TFLite / YAMNet stack from the app
 - #24 open (1 comments, n1ghter): CI: pin the Rust toolchain and actions, set permissions, audit deps

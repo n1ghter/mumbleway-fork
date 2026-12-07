@@ -210,6 +210,21 @@ impl SessionManager {
         }
     }
 
+    /// Tells every session the device's network changed or came back.
+    ///
+    /// Connected sessions probe their link at once; idle and reconnecting
+    /// ones ignore it (see [`SessionCommand::NetworkAvailable`]). Call it
+    /// from the platform's connectivity callback.
+    ///
+    /// A hint, so it never waits: a session whose queue is full is busy
+    /// connecting and has nothing to probe yet, and blocking here would hold
+    /// the manager — and every other call into the engine — behind it.
+    pub fn network_available(&self) {
+        for slot in self.slots.values() {
+            let _ = slot.commands.try_send(SessionCommand::NetworkAvailable);
+        }
+    }
+
     /// Stops and removes one session.
     pub async fn remove(&mut self, server_id: &str) -> Result<()> {
         if let Some(slot) = self.slots.remove(server_id) {

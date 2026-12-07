@@ -914,9 +914,14 @@ Three details that are not arbitrary:
   negotiation takes and through one that never finishes, so a stuck open also
   expires. In the listening state nothing ticks.
 
-Somebody else talking holds it open too. A rider waiting for an answer is in
-the middle of a conversation, and each transition renegotiates an SCO link —
-audible, and a second or two long.
+**Correction (2026-11-30): the cooldown follows the rider, not the room.**
+Incoming audio used to keep capture open too, to avoid renegotiating the
+hands-free link while the rider waited for a reply. The check used the
+speaker meters, which measure every received sound, not just speech. In a
+headset test a brief beep every five seconds kept resetting the thirty-second
+countdown while the rider was quiet. Only local speech or an explicit
+transmit hold now resets it. The rider can still hear incoming audio when
+the microphone closes.
 
 ### And the taps that remain have a chord
 

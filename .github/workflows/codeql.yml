@@ -1,0 +1,142 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '31 3 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in step with build.yml: these projects depend on Flutter tooling.
+  FLUTTER_VERSION: '3.44.8'
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: actions,               runner: ubuntu-latest, build-mode: none }
+          - { language: c-cpp,                 runner: ubuntu-latest, build-mode: none }
+          - { language: javascript-typescript, runner: ubuntu-latest, build-mode: none }
+          - { language: python,                runner: ubuntu-latest, build-mode: none }
+          - { language: ruby,                  runner: ubuntu-latest, build-mode: none }
+          - { language: rust,                  runner: ubuntu-latest, build-mode: none }
+          - { language: java-kotlin,           runner: ubuntu-latest, build-mode: manual }
+          - { language: swift,                 runner: macos-26,      build-mode: manual }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - if: matrix.build-mode == 'manual'
+        uses: dtolnay/rust-toolchain@stable
+
+      - if: matrix.build-mode == 'manual'
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
+
+      - if: matrix.build-mode == 'manual'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - if: matrix.language == 'java-kotlin'
+        uses: android-actions/setup-android@v3
+        with:
+          # The obsolete SDK package "tools" is not installable; see build.yml.
+          packages: platform-tools
+
+      - if: matrix.language == 'java-kotlin'
+        run: rustup target add aarch64-linux-android
+
+      - if: matrix.language == 'swift'
+        run: rustup target add aarch64-apple-ios
+
+      - name: Generate Flutter files and install Apple dependencies
+        if: matrix.language == 'swift'
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build macos --release --config-only
+          flutter build ios --release --no-codesign --config-only
+
+      - uses: github/codeql-action/init@v4
+        id: codeql
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Compile Android Kotlin through Flutter
+        if: matrix.language == 'java-kotlin'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter pub get
+          # Compiling one ABI exercises the same Kotlin sources.
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee "$RUNNER_TEMP/codeql-android.log"
+          # Cargokit failures can leave Gradle successful with a stale library.
+          if grep -q 'SEVERE' "$RUNNER_TEMP/codeql-android.log"; then
+            echo '::error::Cargokit failed to compile the Android Rust library'
+            exit 1
+          fi
+
+      - name: Trace the macOS and iOS Swift builds
+        if: matrix.language == 'swift'
+        working-directory: app
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
+        run: |
+          # Building through Flutter succeeded but produced no Swift extraction.
+          # Trace the real Xcode executable, not Flutter or the system shim.
+          xcodebuild="$(xcode-select -p)/usr/bin/xcodebuild"
+          "$xcodebuild" -version
+          settings=(
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+            COMPILER_INDEX_STORE_ENABLE=NO COMPILATION_CACHE_ENABLE_CACHING=NO
+            SWIFT_ENABLE_COMPILE_CACHE=NO SWIFT_USE_INTEGRATED_DRIVER=NO
+          )
+          "$CODEQL" database trace-command --working-dir="$PWD/macos" \
+            -- "$CODEQL_EXTRACTOR_SWIFT_WIP_DATABASE" "$xcodebuild" build -quiet \
+            -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination "platform=macOS,arch=$(uname -m)" ONLY_ACTIVE_ARCH=YES \
+            -derivedDataPath "$PWD/build/macos" "${settings[@]}"
+          "$CODEQL" database trace-command --working-dir="$PWD/ios" \
+            -- "$CODEQL_EXTRACTOR_SWIFT_WIP_DATABASE" "$xcodebuild" build -quiet \
+            -workspace Runner.xcworkspace -scheme Runner -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            BUILD_DIR="$PWD/build/ios" "${settings[@]}"
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          # Validate extraction and queries while default setup is still active.
+          # Unset this repository variable after switching to advanced setup.
+          upload: ${{ vars.CODEQL_VALIDATE_ONLY == 'true' && 'never' || 'always' }}
+          upload-database: ${{ vars.CODEQL_VALIDATE_ONLY != 'true' }}

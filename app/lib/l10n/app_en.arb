@@ -419,6 +419,18 @@
   "qrCarriesPassword": "This code contains the password. Anyone who can see it — including over your shoulder, or in a photograph — can connect as you.",
   "shareQrImage": "Share the code",
   "qrCouldNotRender": "The code could not be drawn.",
+  "saveQrImage": "Save as…",
+  "copyInviteLink": "Copy invite link",
+  "inviteLinkCopied": "Invite link copied to the clipboard.",
+  "qrSavedTo": "Code saved: {path}",
+  "@qrSavedTo": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "showInFolder": "Show",
   "joinMeOn": "Join me on {name}",
   "@joinMeOn": {
     "description": "Subject line when sharing an invite.",
@@ -437,6 +449,17 @@
   "qrPointAtCode": "Point the camera at the code",
   "jitterBuffer": "Incoming audio buffer",
   "jitterBufferBody": "How much of what others say is held back before it is played. More buffer rides out a patchy signal without gaps; less means you hear them sooner. MumbleWay adds to it by itself when a link starts losing packets, and comes back down to this. Raise it if the playback gaps counter in Diagnostics keeps climbing.",
+  "voiceBitrate": "Voice bitrate",
+  "voiceBitrateAuto": "Choose automatically",
+  "voiceBitrateAutoNow": "Auto, now {kbps} kbit/s",
+  "@voiceBitrateAutoNow": {
+    "placeholders": {
+      "kbps": {
+        "type": "int"
+      }
+    }
+  },
+  "voiceBitrateBody": "How many bits a second your voice is sent with. Automatic starts at 32 kbit/s, climbs to 48 on a clean link and steps down when the server reports your packets going missing, the round trip growing, or voice falling back to TCP. A higher bitrate is a clearer voice and more mobile data: about 17 MB per hour of talking at 24 kbit/s, 27 MB at 48. The server's own limit always applies on top.",
   "milliseconds": "{ms} ms",
   "@milliseconds": {
     "description": "A duration in milliseconds, shown beside a slider.",
@@ -1435,5 +1458,9 @@
       }
     }
   },
-  "pocketBlockedByPushToTalk": "Unavailable while the microphone mode is push to talk: a button cannot be instant if the microphone is closed until you tap. Choose voice activated or open mic first."
+  "pocketBlockedByPushToTalk": "Unavailable while the microphone mode is push to talk: a button cannot be instant if the microphone is closed until you tap. Choose voice activated or open mic first.",
+  "globalHotkey": "Global",
+  "globalHotkeyTooltip": "Work even when MumbleWay is in the background",
+  "globalHotkeyUnavailable": "Not working in the background: the system or another app already uses this shortcut",
+  "globalHotkeyRequiresModifier": "Global hotkeys require a modifier or an F-key"
 }

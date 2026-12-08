@@ -307,15 +307,10 @@ class MainActivity : FlutterActivity() {
         buttonChannel = buttons
         buttons.setMethodCallHandler { call, result ->
             when (call.method) {
-                // "A media button is bound or being learned". Answered for the
-                // settings screen, but it does not move the media session:
-                // a saved binding is only used during a call, which holds the
-                // session itself, and holding it while idle would put us
-                // ahead of the rider's music player.
-                "captureMediaButtons" -> {
-                    val want = call.arguments as? Boolean ?: false
-                    result.success(if (want) "listening" else "idle")
-                }
+                // A saved binding isn't a media session. Report actual state
+                // without claiming the keys just because a binding exists.
+                "captureMediaButtons" ->
+                    result.success(if (OverlayService.isCapturingMediaButtons) "listening" else "idle")
                 // Learning a button is the one reason to hold the session
                 // outside a call: the press has to reach us to be learned.
                 "learnMediaButtons" -> {
@@ -333,6 +328,9 @@ class MainActivity : FlutterActivity() {
                     mapOf("keyCode" to keyCode, "pressed" to pressed),
                 )
             }
+        }
+        OverlayService.onMediaCaptureChanged = { listening ->
+            runOnUiThread { buttons.invokeMethod("mediaCaptureChanged", listening) }
         }
 
         ch.setMethodCallHandler { call, result ->
@@ -498,6 +496,7 @@ class MainActivity : FlutterActivity() {
         audioRouting.deactivate()
         OverlayService.onTransmit = null
         OverlayService.onMediaButton = null
+        OverlayService.onMediaCaptureChanged = null
         OverlayService.onToggleMute = null
         OverlayService.onToggleDeafen = null
         OverlayService.onOpenApp = null

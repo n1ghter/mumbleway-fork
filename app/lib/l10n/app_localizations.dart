@@ -1723,6 +1723,36 @@ abstract class L {
   /// **'The code could not be drawn.'**
   String get qrCouldNotRender;
 
+  /// No description provided for @saveQrImage.
+  ///
+  /// In en, this message translates to:
+  /// **'Save as…'**
+  String get saveQrImage;
+
+  /// No description provided for @copyInviteLink.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy invite link'**
+  String get copyInviteLink;
+
+  /// No description provided for @inviteLinkCopied.
+  ///
+  /// In en, this message translates to:
+  /// **'Invite link copied to the clipboard.'**
+  String get inviteLinkCopied;
+
+  /// No description provided for @qrSavedTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Code saved: {path}'**
+  String qrSavedTo(String path);
+
+  /// No description provided for @showInFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'Show'**
+  String get showInFolder;
+
   /// Subject line when sharing an invite.
   ///
   /// In en, this message translates to:
@@ -1782,6 +1812,30 @@ abstract class L {
   /// In en, this message translates to:
   /// **'How much of what others say is held back before it is played. More buffer rides out a patchy signal without gaps; less means you hear them sooner. MumbleWay adds to it by itself when a link starts losing packets, and comes back down to this. Raise it if the playback gaps counter in Diagnostics keeps climbing.'**
   String get jitterBufferBody;
+
+  /// No description provided for @voiceBitrate.
+  ///
+  /// In en, this message translates to:
+  /// **'Voice bitrate'**
+  String get voiceBitrate;
+
+  /// No description provided for @voiceBitrateAuto.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose automatically'**
+  String get voiceBitrateAuto;
+
+  /// No description provided for @voiceBitrateAutoNow.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto, now {kbps} kbit/s'**
+  String voiceBitrateAutoNow(int kbps);
+
+  /// No description provided for @voiceBitrateBody.
+  ///
+  /// In en, this message translates to:
+  /// **'How many bits a second your voice is sent with. Automatic starts at 32 kbit/s, climbs to 48 on a clean link and steps down when the server reports your packets going missing, the round trip growing, or voice falling back to TCP. A higher bitrate is a clearer voice and more mobile data: about 17 MB per hour of talking at 24 kbit/s, 27 MB at 48. The server\'s own limit always applies on top.'**
+  String get voiceBitrateBody;
 
   /// A duration in milliseconds, shown beside a slider.
   ///
@@ -2736,6 +2790,12 @@ abstract class L {
   /// In en, this message translates to:
   /// **'Listening for a remote'**
   String get remoteListening;
+
+  /// No description provided for @remoteIdle.
+  ///
+  /// In en, this message translates to:
+  /// **'Not listening for a remote'**
+  String get remoteIdle;
 
   /// No description provided for @remoteNothingYet.
   ///
@@ -4368,6 +4428,30 @@ abstract class L {
   /// In en, this message translates to:
   /// **'Unavailable while the microphone mode is push to talk: a button cannot be instant if the microphone is closed until you tap. Choose voice activated or open mic first.'**
   String get pocketBlockedByPushToTalk;
+
+  /// No description provided for @globalHotkey.
+  ///
+  /// In en, this message translates to:
+  /// **'Global'**
+  String get globalHotkey;
+
+  /// No description provided for @globalHotkeyTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Work even when MumbleWay is in the background'**
+  String get globalHotkeyTooltip;
+
+  /// No description provided for @globalHotkeyUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Not working in the background: the system or another app already uses this shortcut'**
+  String get globalHotkeyUnavailable;
+
+  /// No description provided for @globalHotkeyRequiresModifier.
+  ///
+  /// In en, this message translates to:
+  /// **'Global hotkeys require a modifier or an F-key'**
+  String get globalHotkeyRequiresModifier;
 }
 
 class _LDelegate extends LocalizationsDelegate<L> {

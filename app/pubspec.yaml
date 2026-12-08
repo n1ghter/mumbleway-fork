@@ -98,6 +98,9 @@ dependencies:
   # third_party/tflite_flutter/lib/src/bindings/bindings.dart.
   tflite_flutter:
     path: third_party/tflite_flutter
+  # Tells the engine when the network changes, so a connected session probes
+  # its link at once (services/network_watch.dart).
+  connectivity_plus: ^7.3.2
 dev_dependencies:
   flutter_test:
     sdk: flutter

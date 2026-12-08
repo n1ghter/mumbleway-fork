@@ -212,11 +212,13 @@ class OverlayService : Service() {
          */
         @Volatile
         var onMediaButton: ((Int, Boolean) -> Unit)? = null
+        var onMediaCaptureChanged: ((Boolean) -> Unit)? = null
 
         @Volatile
         private var instance: OverlayService? = null
 
         val isRunning: Boolean get() = instance != null
+        val isCapturingMediaButtons: Boolean get() = instance?.mediaSession != null
 
         @Volatile
         private var mediaListening = false
@@ -401,6 +403,7 @@ class OverlayService : Service() {
 
         session.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(intent: Intent): Boolean {
+                if (mediaSession !== session) return false
                 val event: KeyEvent? =
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
@@ -414,11 +417,14 @@ class OverlayService : Service() {
                 // a toggle over and over.
                 if (event.repeatCount > 0) return true
 
+                if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) {
+                    return false
+                }
                 val pressed = event.action == KeyEvent.ACTION_DOWN
                 onMediaButton?.invoke(event.keyCode, pressed)
                 return true
             }
-        })
+        }, mainHandler)
 
         session.setPlaybackState(
             PlaybackState.Builder()
@@ -436,12 +442,15 @@ class OverlayService : Service() {
                 .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
                 .build(),
         )
-        session.isActive = true
         mediaSession = session
+        session.isActive = true
+        onMediaCaptureChanged?.invoke(true)
     }
 
     private fun deactivateMediaSession() {
-        mediaSession?.apply {
+        val session = mediaSession ?: return
+        mediaSession = null
+        session.apply {
             setPlaybackState(
                 PlaybackState.Builder()
                     .setActions(0L)
@@ -451,7 +460,7 @@ class OverlayService : Service() {
             isActive = false
             release()
         }
-        mediaSession = null
+        onMediaCaptureChanged?.invoke(false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

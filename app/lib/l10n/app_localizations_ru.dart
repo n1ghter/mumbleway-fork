@@ -909,6 +909,24 @@ class LRu extends L {
   String get qrCouldNotRender => 'Не удалось построить код.';
 
   @override
+  String get saveQrImage => 'Сохранить как…';
+
+  @override
+  String get copyInviteLink => 'Скопировать ссылку-приглашение';
+
+  @override
+  String get inviteLinkCopied =>
+      'Ссылка-приглашение скопирована в буфер обмена.';
+
+  @override
+  String qrSavedTo(String path) {
+    return 'Код сохранён: $path';
+  }
+
+  @override
+  String get showInFolder => 'Показать';
+
+  @override
   String joinMeOn(String name) {
     return 'Подключайтесь: $name';
   }
@@ -942,6 +960,21 @@ class LRu extends L {
   @override
   String get jitterBufferBody =>
       'Сколько речи собеседников накапливается перед воспроизведением. Больший буфер сглаживает неустойчивую связь и убирает провалы; меньший — вы слышите собеседника раньше. При потерях пакетов MumbleWay наращивает буфер сам и потом возвращается к этому значению. Увеличьте, если счётчик провалов воспроизведения в диагностике продолжает расти.';
+
+  @override
+  String get voiceBitrate => 'Битрейт голоса';
+
+  @override
+  String get voiceBitrateAuto => 'Подбирать автоматически';
+
+  @override
+  String voiceBitrateAutoNow(int kbps) {
+    return 'Авто, сейчас $kbps кбит/с';
+  }
+
+  @override
+  String get voiceBitrateBody =>
+      'С каким битрейтом отправляется ваш голос. В автоматическом режиме он начинается с 32 кбит/с, на чистой связи поднимается до 48 и снижается, когда сервер сообщает о потерях ваших пакетов, растёт задержка или голос уходит на TCP. Чем выше битрейт, тем чище голос и больше мобильного трафика: около 17 МБ за час разговора при 24 кбит/с и 27 МБ при 48. Ограничение сервера действует всегда.';
 
   @override
   String milliseconds(int ms) {
@@ -1458,6 +1491,9 @@ class LRu extends L {
 
   @override
   String get remoteListening => 'Ожидание пульта';
+
+  @override
+  String get remoteIdle => 'Кнопки пульта не принимаются';
 
   @override
   String get remoteNothingYet => 'кнопок пока не получено';
@@ -2399,4 +2435,18 @@ class LRu extends L {
   @override
   String get pocketBlockedByPushToTalk =>
       'Недоступно, пока режим микрофона — «По нажатию»: кнопка не может сработать сразу, если микрофон закрыт до постукивания. Выберите «По голосу» или «Открытый микрофон».';
+
+  @override
+  String get globalHotkey => 'Глобально';
+
+  @override
+  String get globalHotkeyTooltip => 'Работает, даже когда MumbleWay в фоне';
+
+  @override
+  String get globalHotkeyUnavailable =>
+      'В фоне не работает: это сочетание уже занято системой или другим приложением';
+
+  @override
+  String get globalHotkeyRequiresModifier =>
+      'Глобальная клавиша требует модификатор или F-клавишу';
 }

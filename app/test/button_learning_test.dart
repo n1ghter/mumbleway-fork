@@ -44,7 +44,7 @@ void main() {
 
     test('each of the buttons a remote actually sends can be learned', () {
       for (final code in [playPause, next, previous]) {
-          int? learned;
+        int? learned;
         buttons.learnNext((id, _) => learned = id);
         buttons.handleMediaButton(code, true);
         expect(

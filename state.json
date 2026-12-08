@@ -356,12 +356,12 @@
     7244761026,
     7250442080
    ],
-   "head": "0f1a687",
-   "mergeable": "dirty",
+   "head": "e66ebca",
+   "mergeable": "unstable",
    "new": [],
    "state": "open",
    "title": "Pin Rust and every action, and let Dependabot move them",
-   "updated": "2026-11-29T04:05:32Z"
+   "updated": "2026-12-08T07:07:50Z"
   },
   "31": {
    "branch": "claude/project-thread-kv4q76-short-build-dir",

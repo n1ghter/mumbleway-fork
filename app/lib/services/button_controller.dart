@@ -193,8 +193,11 @@ class ButtonController {
   int? _swallowRelease;
 
   bool _installed = false;
-  bool _toggleState = false;
+  // The key that latched transmit, or null when the toggle is off.
+  int? _transmitToggleKey;
   int _syncGeneration = 0;
+  int _captureRequest = 0;
+  bool _androidCallActive = false;
 
   /// Active PTT bindings `(keyId, modifiers)` so releasing either the main key
   /// or any required modifier stops transmission cleanly without double-firing.
@@ -345,9 +348,7 @@ class ButtonController {
   }
 
   void removeBinding(int keyId, {int modifiers = 0}) {
-    _bindings.removeWhere(
-      (e) => e.keyId == keyId && e.modifiers == modifiers,
-    );
+    _bindings.removeWhere((e) => e.keyId == keyId && e.modifiers == modifiers);
     _releaseMissingPtt();
     _syncCapture();
   }
@@ -375,10 +376,20 @@ class ButtonController {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'mediaButton') {
         final args = (call.arguments as Map).cast<String, dynamic>();
-        handleMediaButton(
-          args['keyCode'] as int? ?? 0,
-          args['pressed'] as bool? ?? false,
-        );
+        final pressed = args['pressed'] as bool? ?? false;
+        // A late press from a released session must not re-key the engine.
+        // Idle Learn can still accept a press, but never fires a binding.
+        if (pressed &&
+            defaultTargetPlatform == TargetPlatform.android &&
+            !_androidCallActive &&
+            !isLearning) {
+          return;
+        }
+        handleMediaButton(args['keyCode'] as int? ?? 0, pressed);
+      } else if (call.method == 'mediaCaptureChanged' &&
+          call.arguments is bool) {
+        _captureRequest++;
+        _setCaptureState(call.arguments == true ? 'listening' : 'idle');
       } else if (call.method == 'globalHotkey') {
         final args = call.arguments;
         if (args is Map) {
@@ -389,7 +400,9 @@ class ButtonController {
             handleGlobalHotkey(
               keyId,
               pressed,
-              modifiers: rawMods is int ? (rawMods & ButtonBinding._modMask) : 0,
+              modifiers: rawMods is int
+                  ? (rawMods & ButtonBinding._modMask)
+                  : 0,
             );
           }
         }
@@ -398,11 +411,34 @@ class ButtonController {
     });
   }
 
+  /// Stops media-key transmit when the last Android call goes away.
+  ///
+  /// A removed MediaSession may never deliver key-up. Toggle also belongs to
+  /// the call: an idle knob cannot turn it off, and a new call must not inherit
+  /// it. Keep non-media inputs alone; they don't use the session.
+  void setAndroidCallActive(bool active) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    _androidCallActive = active;
+    if (active) return;
+
+    final toggleKey = _transmitToggleKey;
+    final clearsToggle = toggleKey != null && isSyntheticMediaKey(toggleKey);
+    if (clearsToggle) _transmitToggleKey = null;
+    final before = _activePtt.length;
+    _activePtt.removeWhere((entry) => isSyntheticMediaKey(entry.$1));
+    if ((clearsToggle || _activePtt.length != before) &&
+        _transmitToggleKey == null &&
+        _activePtt.isEmpty) {
+      onTransmit?.call(false);
+    }
+  }
+
   void dispose() {
     if (!_installed) return;
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     _channel.setMethodCallHandler(null);
     _activePtt.clear();
+    _transmitToggleKey = null;
     resetDeduplication();
     _installed = false;
   }
@@ -434,23 +470,24 @@ class ButtonController {
   /// to push-to-talk and plain rude otherwise, so it is asked for only while a
   /// media binding exists or one is being learned.
   ///
-  /// Android reports the same buttons through its media session without any of
-  /// this, and has no handler for the call.
+  /// Android reports the same buttons through its media session, which it
+  /// holds during a call. Outside one it needs to know only whether a button
+  /// is being learned — not whether one is bound — so a saved binding never
+  /// keeps an idle app ahead of the rider's music player; see
+  /// [_syncAndroidLearning].
   void _syncCapture() {
     _syncGeneration++;
+    _syncAndroidLearning();
+    final request = ++_captureRequest;
     final want =
         _learner != null || _bindings.any((b) => b.keyId >= _mediaKeyBase);
     _channel
         .invokeMethod<String>('captureMediaButtons', want)
         .then((reply) {
-          captureState = reply;
-          onCaptureChanged?.call();
+          if (request == _captureRequest) _setCaptureState(reply);
         })
         .catchError((Object _) {
-          // No handler here, which is every platform but iOS. Android reports
-          // the same buttons through its media session without being asked.
-          captureState = null;
-          onCaptureChanged?.call();
+          if (request == _captureRequest) _setCaptureState(null);
           return null;
         });
 
@@ -521,12 +558,43 @@ class ButtonController {
     };
   }
 
+  /// The last learning state sent to Android, so a binding change that leaves
+  /// it as it was sends nothing.
+  bool? _androidLearningSent;
+
+  /// Tells Android whether a button is being learned: the only reason, outside
+  /// a call, for it to hold an active media session.
+  void _syncAndroidLearning() {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final learning = _learner != null;
+    if (learning == _androidLearningSent) return;
+    _androidLearningSent = learning;
+    onAndroidLearningForTest?.call(learning);
+    _channel.invokeMethod<void>('learnMediaButtons', learning).catchError((
+      Object _,
+    ) {
+      // An engine without the handler (a test, an older host) simply keeps
+      // whatever the call itself decides.
+      return null;
+    });
+  }
+
+  /// Observes what [_syncAndroidLearning] sends, for tests.
+  @visibleForTesting
+  void Function(bool learning)? onAndroidLearningForTest;
+
   /// What the platform said when last asked to listen for remote buttons.
   ///
   /// Null where the question does not apply. Shown in settings because a
   /// platform that is not listening and a remote that is not sending look
   /// identical from the outside — which is exactly how the last round went.
   String? captureState;
+
+  void _setCaptureState(String? state) {
+    if (state == captureState) return;
+    captureState = state;
+    onCaptureChanged?.call();
+  }
 
   /// Called when [captureState] changes, so the screen showing it can rebuild.
   VoidCallback? onCaptureChanged;
@@ -553,8 +621,9 @@ class ButtonController {
         }
         final learner = _learner!;
         final gen = _syncGeneration;
-        final modifiers =
-            (supportsGlobalHotkeys || _isDesktop) ? _currentModifiers() : 0;
+        final modifiers = (supportsGlobalHotkeys || _isDesktop)
+            ? _currentModifiers()
+            : 0;
         _learner = null;
         _swallowRelease = id;
         learner(id, _describe(event.logicalKey), modifiers);
@@ -580,7 +649,12 @@ class ButtonController {
     final currentModifiers = _currentModifiers();
 
     if (event is KeyRepeatEvent) {
-      return _dispatch(id, false, modifiers: currentModifiers, isRepeat: true) ||
+      return _dispatch(
+            id,
+            false,
+            modifiers: currentModifiers,
+            isRepeat: true,
+          ) ||
           _hasActivePttForKey(id);
     }
 
@@ -704,6 +778,7 @@ class ButtonController {
         final learner = _learner!;
         _learner = null;
         _swallowRelease = id;
+        _syncCapture();
         learner(id, describeMediaKey(id), 0);
       }
       // Swallowed either way: the button being bound must not also fire
@@ -711,9 +786,11 @@ class ButtonController {
       return;
     }
 
-    if (!pressed && _swallowRelease == id) {
+    if (_swallowRelease == id) {
+      // The session may have been released while letting go of a learned
+      // button. A fresh press must not have its own release swallowed.
       _swallowRelease = null;
-      return;
+      if (!pressed) return;
     }
 
     _dispatch(id, pressed);
@@ -780,8 +857,8 @@ class ButtonController {
         }
       case ButtonAction.toggleTransmit:
         if (pressed) {
-          _toggleState = !_toggleState;
-          onTransmit?.call(_toggleState);
+          _transmitToggleKey = _transmitToggleKey == null ? keyId : null;
+          onTransmit?.call(_transmitToggleKey != null);
         }
       case ButtonAction.toggleMute:
         if (pressed) onToggleMute?.call();

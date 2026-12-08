@@ -2791,6 +2791,12 @@ abstract class L {
   /// **'Listening for a remote'**
   String get remoteListening;
 
+  /// No description provided for @remoteIdle.
+  ///
+  /// In en, this message translates to:
+  /// **'Not listening for a remote'**
+  String get remoteIdle;
+
   /// No description provided for @remoteNothingYet.
   ///
   /// In en, this message translates to:

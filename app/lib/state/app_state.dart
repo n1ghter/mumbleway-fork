@@ -4779,6 +4779,7 @@ class AppState extends ChangeNotifier {
     final active = _callInProgress;
     if (active == _lastCallActive) return;
     _lastCallActive = active;
+    buttons.setAndroidCallActive(active);
     unawaited(PowerBridge.instance.setCallActive(active));
   }
 

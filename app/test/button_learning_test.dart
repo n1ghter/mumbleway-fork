@@ -44,7 +44,7 @@ void main() {
 
     test('each of the buttons a remote actually sends can be learned', () {
       for (final code in [playPause, next, previous]) {
-          int? learned;
+        int? learned;
         buttons.learnNext((id, _) => learned = id);
         buttons.handleMediaButton(code, true);
         expect(
@@ -112,6 +112,30 @@ void main() {
       buttons.handleMediaButton(playPause, true);
 
       expect(transmits, 1);
+    });
+  });
+
+  group('Android media session outside a call', () {
+    tearDown(() => buttons.onAndroidLearningForTest = null);
+
+    test('a saved media binding alone does not ask for it, learning does', () {
+      final sent = <bool>[];
+      buttons.onAndroidLearningForTest = sent.add;
+
+      buttons.setBindings([
+        ButtonBinding(
+          keyId: ButtonController.mediaKeyId(playPause),
+          action: ButtonAction.pushToTalk,
+        ),
+      ]);
+      expect(sent, isNot(contains(true)), reason: 'binding kept it active');
+
+      buttons.learnNext((_, _) {});
+      expect(sent.last, isTrue);
+
+      buttons.cancelLearning();
+      expect(sent.last, isFalse);
+      expect(sent.where((s) => s), hasLength(1));
     });
   });
 }

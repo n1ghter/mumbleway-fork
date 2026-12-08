@@ -1493,6 +1493,9 @@ class LRu extends L {
   String get remoteListening => 'Ожидание пульта';
 
   @override
+  String get remoteIdle => 'Кнопки пульта не принимаются';
+
+  @override
   String get remoteNothingYet => 'кнопок пока не получено';
 
   @override

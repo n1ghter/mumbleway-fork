@@ -1502,6 +1502,9 @@ class LEn extends L {
   String get remoteListening => 'Listening for a remote';
 
   @override
+  String get remoteIdle => 'Not listening for a remote';
+
+  @override
   String get remoteNothingYet => 'no button received yet';
 
   @override

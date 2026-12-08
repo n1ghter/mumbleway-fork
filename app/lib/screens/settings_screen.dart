@@ -78,6 +78,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    // Learning lives on the singleton button controller, not on this screen.
+    // Leaving Settings mid-Learn would otherwise keep it armed, and with it
+    // the media session that takes play/pause away from the music player.
+    // The controller directly, not AppState: notifying listeners while the
+    // tree is being torn down would rebuild other widgets mid-unmount.
+    final buttons = _held?.buttons;
+    if (buttons != null && buttons.isLearning) buttons.cancelLearning();
     _held?.releaseAudio();
     super.dispose();
   }
@@ -1225,7 +1232,7 @@ class _ButtonDiagnostics extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
       child: Text(
-        '${l.remoteListening}  ·  '
+        '${buttons.captureState == 'idle' ? l.remoteIdle : l.remoteListening}  ·  '
         '${heard == null ? l.remoteNothingYet : l.remoteLastButton(heard)}',
         style: TextStyle(
           fontSize: 11,

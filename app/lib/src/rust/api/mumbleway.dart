@@ -8,9 +8,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'mumbleway.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `allocate_slot`, `app`, `config_to_profile`, `cue_for_moderation`, `cue_for_transition`, `emit`, `from_profile_index`, `from_spec`, `into_spec`, `is_waiting`, `rung_at`, `send_command`, `status_of`, `to_profile`, `to_transmit`, `ui_rights`
+// These functions are ignored because they are not marked as `pub`: `allocate_slot`, `app`, `config_to_profile`, `cue_for_moderation`, `cue_for_transition`, `emit`, `fanout_outgoing`, `from_profile_index`, `from_spec`, `into_spec`, `is_waiting`, `prune_outgoing`, `rung_at`, `send_command`, `status_of`, `to_profile`, `to_transmit`, `ui_rights`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `App`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 /// Starts the engine. Must be called once before anything else.
 Future<void> startEngine({required StartupOptions options}) =>
@@ -315,6 +315,15 @@ Future<void> setSelfDeaf({required String serverId, required bool deaf}) =>
 /// Removes a server and stops its session.
 Future<void> removeServer({required String serverId}) =>
     RustLib.instance.api.crateApiMumblewayRemoveServer(serverId: serverId);
+
+/// Tells every session the device's network has just changed or come back.
+///
+/// A connected session pings the server at once over TCP and UDP, so a link
+/// that died with the old network is found without waiting for the next
+/// keepalive. It never starts a connection or shortens a reconnect backoff.
+/// Called from the app's connectivity listener.
+Future<void> networkAvailable() =>
+    RustLib.instance.api.crateApiMumblewayNetworkAvailable();
 
 /// Mutes or unmutes the local microphone.
 void setMicrophoneMuted({required bool muted}) =>
@@ -622,6 +631,25 @@ int jitterBufferMs() => RustLib.instance.api.crateApiMumblewayJitterBufferMs();
 (int, int, int) jitterBufferBoundsMs() =>
     RustLib.instance.api.crateApiMumblewayJitterBufferBoundsMs();
 
+/// Sets the voice bitrate: `0` for "Auto", which follows our own link as the
+/// server measures it, or a fixed number of bits per second, snapped to the
+/// range [`voice_bitrate_bounds_bps`] reports. A server's bandwidth allowance
+/// still applies on top of either.
+void setVoiceBitrate({required int bps}) =>
+    RustLib.instance.api.crateApiMumblewaySetVoiceBitrate(bps: bps);
+
+/// The voice bitrate setting: `0` for "Auto", otherwise the fixed rate.
+int voiceBitrateSetting() =>
+    RustLib.instance.api.crateApiMumblewayVoiceBitrateSetting();
+
+/// What the encoder is sending right now, after "Auto" and any server cap.
+int voiceBitrateNowBps() =>
+    RustLib.instance.api.crateApiMumblewayVoiceBitrateNowBps();
+
+/// The range a fixed bitrate may take, as `(minimum, maximum, step)` in bit/s.
+(int, int, int) voiceBitrateBoundsBps() =>
+    RustLib.instance.api.crateApiMumblewayVoiceBitrateBoundsBps();
+
 /// Acoustic echo cancellation, applied to the microphone before anything else.
 void setEchoCancellation({required bool on_}) =>
     RustLib.instance.api.crateApiMumblewaySetEchoCancellation(on_: on_);
@@ -704,6 +732,13 @@ void noteSessionEvent({required String message}) =>
 /// later — this is the half-second.
 void audioSessionRebuilt() =>
     RustLib.instance.api.crateApiMumblewayAudioSessionRebuilt();
+
+/// iOS has yielded its audio session. Keep the requested capture mode but
+/// hold off on device recovery until the session is available again.
+void setPlatformAudioInterrupted({required bool interrupted}) => RustLib
+    .instance
+    .api
+    .crateApiMumblewaySetPlatformAudioInterrupted(interrupted: interrupted);
 
 Future<void> setAudioRoute({required int code}) =>
     RustLib.instance.api.crateApiMumblewaySetAudioRoute(code: code);

@@ -231,7 +231,6 @@ impl Identity {
             }
         }
 
-        std::fs::create_dir_all(dir)?;
         let id = Self::generate(common_name)?;
         // The key goes first: a pair is only loaded when both files are there,
         // so a crash between the two renames leaves a lone key, which the next
@@ -339,55 +338,41 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8], secret: bool) -> Resul
     Ok(())
 }
 
-/// Exclusive use of an identity directory, held by a lock file that is created
-/// atomically and removed on drop. A lock older than [`IDENTITY_LOCK_STALE`]
-/// was left by a process that died holding it, and is taken over.
+/// Exclusive use of a profile's identity files. Keep the lock file in place:
+/// unlinking it would let another process lock a different file at that path.
+/// The OS releases the lock when the handle closes, even if the owner dies.
 struct IdentityLock {
-    path: std::path::PathBuf,
+    _file: std::fs::File,
 }
 
 const IDENTITY_LOCK_FILE: &str = "identity.lock";
-const IDENTITY_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 const IDENTITY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl IdentityLock {
     fn acquire(dir: &std::path::Path) -> Result<Self> {
-        let path = dir.join(IDENTITY_LOCK_FILE);
+        use fs4::fs_std::FileExt;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(dir.join(IDENTITY_LOCK_FILE))?;
         let started = std::time::Instant::now();
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > IDENTITY_LOCK_STALE);
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if started.elapsed() > IDENTITY_LOCK_WAIT {
-                        return Err(CoreError::Tls(format!(
-                            "another MumbleWay is still setting up the identity in {}",
-                            dir.display()
-                        )));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(e) => return Err(e.into()),
+            if file.try_lock_exclusive()? {
+                return Ok(Self { _file: file });
             }
+            if started.elapsed() >= IDENTITY_LOCK_WAIT {
+                return Err(CoreError::Tls(format!(
+                    "another MumbleWay is still setting up the identity in {}",
+                    dir.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-    }
-}
-
-impl Drop for IdentityLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -443,6 +428,9 @@ pub fn client_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn generates_a_usable_identity() {
@@ -554,7 +542,7 @@ mod tests {
         Identity::load_or_create(&dir, "MumbleWay").unwrap();
         assert_eq!(
             files_starting(&dir, "identity"),
-            vec!["identity.crt".to_string(), "identity.key".to_string()]
+            ["identity.crt", "identity.key", IDENTITY_LOCK_FILE]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -581,27 +569,117 @@ mod tests {
         assert_eq!(again.cert_pem, ids[0].cert_pem);
         assert!(files_starting(&dir, "identity.key.broken-").is_empty());
         assert!(files_starting(&dir, "identity.crt.broken-").is_empty());
-        assert!(
-            !dir.join("identity.lock").exists(),
-            "the lock was left behind"
-        );
+        assert!(dir.join(IDENTITY_LOCK_FILE).is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    struct IdentityChild(Child);
+
+    impl Drop for IdentityChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn identity_child(dir: &Path, role: &str) -> IdentityChild {
+        IdentityChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "net::tls::tests::identity_subprocess",
+                ])
+                .env("MW_IDENTITY_TEST_DIR", dir)
+                .env("MW_IDENTITY_TEST_ROLE", role)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn await_identity_marker(dir: &Path, name: &str) {
+        let started = Instant::now();
+        let path = dir.join(name);
+        while !path.is_file() {
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "identity subprocess did not reach {name}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
-    fn a_stale_lock_from_a_dead_process_is_taken_over() {
+    #[ignore = "helper spawned by the identity process test"]
+    fn identity_subprocess() {
+        let Some(dir) = std::env::var_os("MW_IDENTITY_TEST_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let role = std::env::var("MW_IDENTITY_TEST_ROLE").unwrap();
+        if role == "owner" {
+            let _lock = IdentityLock::acquire(&dir).unwrap();
+            let id = Identity::generate("Interrupted").unwrap();
+            // Stop the real process after the key write and before the
+            // certificate write. Drop code must not run.
+            write_atomically(&dir.join(IDENTITY_KEY_FILE), id.key_pem.as_bytes(), true).unwrap();
+            std::fs::write(dir.join("owner-ready"), []).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+        } else {
+            assert!(matches!(role.as_str(), "first" | "second"));
+            std::fs::write(dir.join(format!("{role}-ready")), []).unwrap();
+            await_identity_marker(&dir, "start");
+            let id = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+            let (certs, _) = id.to_rustls().unwrap();
+            std::fs::write(dir.join(role), fingerprint_of(certs[0].as_ref())).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_processes_recover_one_identity_after_the_lock_owner_is_killed() {
+        let dir = scratch_dir("owner-crash");
+        let mut owner = identity_child(&dir, "owner");
+        await_identity_marker(&dir, "owner-ready");
+        let interrupted_key = std::fs::read(dir.join(IDENTITY_KEY_FILE)).unwrap();
+        assert!(!dir.join(IDENTITY_CERT_FILE).exists());
+
+        let mut first = identity_child(&dir, "first");
+        let mut second = identity_child(&dir, "second");
+        await_identity_marker(&dir, "first-ready");
+        await_identity_marker(&dir, "second-ready");
+        std::fs::write(dir.join("start"), []).unwrap();
+        assert!(!dir.join("first").exists() && !dir.join("second").exists());
+        owner.0.kill().unwrap();
+        assert!(!owner.0.wait().unwrap().success());
+
+        await_identity_marker(&dir, "first");
+        await_identity_marker(&dir, "second");
+        assert!(first.0.wait().unwrap().success());
+        assert!(second.0.wait().unwrap().success());
+        let id = Identity::load_or_create(&dir, "MumbleWay").unwrap();
+        let (certs, _) = id.to_rustls().unwrap();
+        let fingerprint = fingerprint_of(certs[0].as_ref());
+        for client in ["first", "second"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(client)).unwrap(),
+                fingerprint
+            );
+        }
+        let kept = files_starting(&dir, "identity.key.broken-");
+        assert_eq!(kept.len(), 1);
+        assert!(std::fs::read(dir.join(&kept[0])).unwrap() == interrupted_key);
+        assert!(files_starting(&dir, "identity.crt.broken-").is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_leftover_lock_file_is_reused_without_replacing_it() {
         let dir = scratch_dir("stale");
-        let lock = dir.join("identity.lock");
-        std::fs::write(&lock, b"").unwrap();
-        let old = std::time::SystemTime::now() - IDENTITY_LOCK_STALE * 2;
-        std::fs::File::options()
-            .write(true)
-            .open(&lock)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        let lock = dir.join(IDENTITY_LOCK_FILE);
+        std::fs::write(&lock, b"the same file").unwrap();
         Identity::load_or_create(&dir, "MumbleWay").unwrap();
-        assert!(!lock.exists());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"the same file");
         std::fs::remove_dir_all(&dir).ok();
     }
 

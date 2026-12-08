@@ -392,6 +392,9 @@ impl UserInfo {
 pub struct NetworkStats {
     pub tcp_ping_ms: f32,
     pub udp_ping_ms: f32,
+    /// Number of UDP pong replies received on this session.
+    #[serde(default)]
+    pub udp_pings: u32,
     pub packets_lost: u32,
     pub packets_late: u32,
     pub transport: Option<TransportStat>,
@@ -545,6 +548,14 @@ pub enum SessionEvent {
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     Connect,
+    /// The operating system reports that the network changed or came back.
+    ///
+    /// A connected session pings the server over TCP and UDP at once, so a
+    /// link that died with the old network is noticed without waiting for the
+    /// next keepalive. A session that is idle or waiting out its reconnect
+    /// backoff ignores it: it never starts an attempt or shortens a backoff,
+    /// because a server bans a client that reconnects too often.
+    NetworkAvailable,
     /// Ask what the rider may do in one particular channel.
     ///
     /// The client asks about the root and the channel it is standing in on its

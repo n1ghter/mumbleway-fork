@@ -4,22 +4,21 @@
 |---|---|---|---|---|---|
 | #61 | merged |  | 2c799ce | `docs/align-docs-licences-lockfiles` | docs: align docs and licences with code, drop unused aes-gcm |
 | #55 | open | clean | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
-| #52 | open | dirty | 06d986d | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
+| #52 | open | unstable | 8939140 | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
 | #51 | open | dirty | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
-| #49 | open | clean | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
+| #49 | open | dirty | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
 | #48 | closed |  | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
 | #44 | merged |  | 08bfcdb | `fix/audio-paydown-rt-cpal` | fix(audio): reuse dehiss scratch buffers, drop idle preview & sync cpal docs |
 | #43 | merged |  | 1817008 | `fix/crypto-varint-net-hardening` | fix(core): harden OCB2 replay history, ResyncGuard, varints, UDP pings & proxy URLs |
 | #38 | merged |  | e44c8c6 | `claude/project-thread-8u68tw-overlay-nag` | Ask for the overlay permission at most once at launch |
 | #33 | merged |  | 875af73 | `claude/project-thread-kv4q76-nick-hint` | feat(app): say when the suggested username was made up |
 | #31 | merged |  | 6301bb8 | `claude/project-thread-kv4q76-short-build-dir` | fix(windows): build the Rust library from a short target dir |
-| #30 | open | unstable | e66ebca | `claude/project-thread-js27gt` | Pin Rust and every action, and let Dependabot move them |
 | #29 | closed |  | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
 | #19 | open | unstable | fb3eeb3 | `fix/bt-headset-reclaim` | Put the call back on a Bluetooth headset that comes back |
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
 
-Closed/merged: #13, #14, #17, #22, #36, #42, #45, #46, #47, #50, #53, #60, #62
+Closed/merged: #13, #14, #17, #22, #30, #36, #42, #45, #46, #47, #50, #53, #60, #62
 
 ## New comments since previous snapshot
 
@@ -89,6 +88,12 @@ Thanks for working through the migration and failure cases. I'm declining this a
 
 If we revisit this, it should be an opt-in feature. Riders who choose it should be told how it affects backup and device moves; everyone else should be able to keep their existing credentials and behavior unchanged.
 
+### #51 comment  by zavitax at 2026-12-08T10:13:15Z
+
+We compared this refill policy with current main (7bfcb48), replaying 29 real recordings with the same audio and recorded speech decisions on both sides. At the middle threshold the replay estimated 161 of 167 onsets fully covered, up from 155. Varying the threshold gave 5 to 7 additional potentially covered openings. The mean buffer at a restart rose from 200.1 to 239.4 ms (about +39 ms); across blocks transmitted in both versions it rose from 200.1 to 201.8 ms (about +1.7 ms). Those are buffering measurements, not an intelligibility score.
+
+We then rendered six matched blind A/B pairs for the openings identified at the middle threshold. I listened and did not hear an audible difference between A and B. The larger look-ahead is real, but this comparison did not show a listening benefit that would justify the added delay at speech restarts. Leaving this open and parked rather than merging it. The recordings were kept local.
+
 ### #61 comment  by zavitax at 2026-11-30T21:07:15Z
 
 Please regenerate both Cargo lockfiles before we merge this. On the exact staged #61 tree, `cargo test --offline --locked --lib` refuses both `core/Cargo.lock` and `app/rust/Cargo.lock`. The normal build job can regenerate them because it does not use `--locked`, so the green PR run did not catch it.
@@ -104,7 +109,6 @@ Please include the regenerated locks and verify both crates with `--locked` on t
 - #40 open (0 comments, n1ghter): audio: reuse dehiss scratch buffers, drop idle preview chain, sync cpal docs & gate Paydown refill
 - #28 open (0 comments, n1ghter): Tagged release claims all stores even when some uploads failed
 - #25 open (0 comments, n1ghter): Remove the unused TFLite / YAMNet stack from the app
-- #24 open (1 comments, n1ghter): CI: pin the Rust toolchain and actions, set permissions, audit deps
 - #23 open (0 comments, n1ghter): Passwords are stored in plain prefs and backed up; privacy.md says Keystore
 - #20 open (1 comments, n1ghter): Use case: MumbleWay for team car quests (Encounter)
 - #18 open (1 comments, n1ghter): Android: call falls back to the phone speaker after a headset recharge or server reconnect

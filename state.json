@@ -59,9 +59,9 @@
   "24": {
    "author": "n1ghter",
    "comments": 1,
-   "state": "open",
+   "state": "closed",
    "title": "CI: pin the Rust toolchain and actions, set permissions, audit deps",
-   "updated": "2026-11-15T00:34:04Z"
+   "updated": "2026-12-08T08:03:15Z"
   },
   "25": {
    "author": "n1ghter",
@@ -357,11 +357,10 @@
     7250442080
    ],
    "head": "e66ebca",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Pin Rust and every action, and let Dependabot move them",
-   "updated": "2026-12-08T07:07:50Z"
+   "updated": "2026-12-08T08:03:14Z"
   },
   "31": {
    "branch": "claude/project-thread-kv4q76-short-build-dir",
@@ -619,7 +618,7 @@
     7238056001
    ],
    "head": "4e342a0",
-   "mergeable": "clean",
+   "mergeable": "dirty",
    "new": [],
    "state": "open",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
@@ -648,14 +647,24 @@
     4726609759,
     4728545370,
     4729559241,
-    6093984593
+    6093984593,
+    7513637926
    ],
    "head": "6944365",
    "mergeable": "dirty",
-   "new": [],
+   "new": [
+    {
+     "at": "2026-12-08T10:13:15Z",
+     "author": "zavitax",
+     "body": "We compared this refill policy with current main (7bfcb48), replaying 29 real recordings with the same audio and recorded speech decisions on both sides. At the middle threshold the replay estimated 161 of 167 onsets fully covered, up from 155. Varying the threshold gave 5 to 7 additional potentially covered openings. The mean buffer at a restart rose from 200.1 to 239.4 ms (about +39 ms); across blocks transmitted in both versions it rose from 200.1 to 201.8 ms (about +1.7 ms). Those are buffering measurements, not an intelligibility score.\r\n\r\nWe then rendered six matched blind A/B pairs for the openings identified at the middle threshold. I listened and did not hear an audible difference between A and B. The larger look-ahead is real, but this comparison did not show a listening benefit that would justify the added delay at speech restarts. Leaving this open and parked rather than merging it. The recordings were kept local.",
+     "id": 7513637926,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
    "state": "open",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
-   "updated": "2026-11-29T01:24:40Z"
+   "updated": "2026-12-08T10:13:15Z"
   },
   "52": {
    "branch": "fix/android-scoped-mediasession",
@@ -666,12 +675,12 @@
     6093984749,
     7292522300
    ],
-   "head": "06d986d",
-   "mergeable": "dirty",
+   "head": "8939140",
+   "mergeable": "unstable",
    "new": [],
    "state": "open",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
-   "updated": "2026-11-30T21:31:14Z"
+   "updated": "2026-12-08T18:38:37Z"
   },
   "53": {
    "branch": "fix/ios-resume-session-rebuilt",

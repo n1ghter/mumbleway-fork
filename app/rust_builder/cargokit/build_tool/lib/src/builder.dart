@@ -185,13 +185,10 @@ class RustBuilder {
   /// Returns the path of directory containing build artifacts.
   Future<String> build() async {
     final extraArgs = _buildOptions?.flags ?? [];
-    final manifestDir = path.isAbsolute(environment.manifestDir)
-        ? environment.manifestDir
-        : path.absolute(environment.manifestDir);
+    final manifestDir = path.normalize(path.absolute(environment.manifestDir));
     final manifestPath = path.join(manifestDir, 'Cargo.toml');
-    final targetTempDir = path.isAbsolute(environment.targetTempDir)
-        ? environment.targetTempDir
-        : path.absolute(environment.targetTempDir);
+    final targetTempDir =
+        path.normalize(path.absolute(environment.targetTempDir));
     runCommand(
       'rustup',
       [
@@ -219,11 +216,11 @@ class RustBuilder {
       // its working directory, not from `--manifest-path`. Without this,
       // `run_build_tool.cmd` leaves CWD in `CARGOKIT_TOOL_TEMP_DIR` (outside
       // the repo under `%LOCALAPPDATA%\cargokit`), skipping `.cargo/config.toml`.
-      workingDirectory: environment.manifestDir,
+      workingDirectory: manifestDir,
       environment: await _buildEnvironment(),
     );
     return path.join(
-      environment.targetTempDir,
+      targetTempDir,
       target.rust,
       environment.configuration.rustName,
     );

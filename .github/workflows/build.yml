@@ -169,6 +169,12 @@ jobs:
         working-directory: app
         run: flutter test
 
+      - name: Cargokit toolchain tests
+        working-directory: app/rust_builder/cargokit/build_tool
+        run: |
+          dart pub get --enforce-lockfile
+          dart test -c source
+
   # ---------------------------------------------------------------------------
   # Dependency licences, sources and advisories (cargo-deny, config in deny.toml)
   #
@@ -212,7 +218,7 @@ jobs:
         run: |
           for crate in core app/rust; do
             echo "::group::$crate"
-            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml check licenses bans sources
+            cargo deny --locked --manifest-path "$crate/Cargo.toml" --config deny.toml check licenses bans sources
             echo "::endgroup::"
           done
 
@@ -222,7 +228,7 @@ jobs:
           status=0
           for crate in core app/rust; do
             echo "::group::$crate"
-            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml check advisories || status=1
+            cargo deny --locked --manifest-path "$crate/Cargo.toml" --config deny.toml check advisories || status=1
             echo "::endgroup::"
           done
           [ $status -eq 0 ] || echo "::warning::cargo-deny found advisories; see the log above"

@@ -38,6 +38,39 @@ import Foundation
 /// headset, where no SCO negotiation covers the gap.
 enum CaptureReconciler {
 
+  /// iOS owns the devices from `.began` through the asynchronous answer to
+  /// "does the app still want audio?" at `.ended`. A second interruption can
+  /// arrive while that answer is in flight.
+  struct Interruption {
+    enum Resume: Equatable {
+      case stale
+      case inactive
+      case activate
+    }
+
+    private(set) var blocksReconfiguration = false
+    private var revision: UInt64 = 0
+
+    mutating func begin() {
+      revision &+= 1
+      blocksReconfiguration = true
+    }
+
+    mutating func requestResume() -> UInt64 {
+      revision &+= 1
+      blocksReconfiguration = true
+      return revision
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool { token == revision }
+
+    mutating func finishResume(_ token: UInt64, wantedActive: Bool, appWantsAudio: Bool) -> Resume {
+      guard isCurrent(token) else { return .stale }
+      blocksReconfiguration = false
+      return wantedActive && appWantsAudio ? .activate : .inactive
+    }
+  }
+
   /// What this app has asked for. `active` is the one leg that cannot be read
   /// back — `AVAudioSession` exposes no `isActive` — so it is a belief, held
   /// by one writer, and the diagnostics panel labels it as such.

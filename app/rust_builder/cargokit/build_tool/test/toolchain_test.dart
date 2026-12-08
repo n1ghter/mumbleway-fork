@@ -82,8 +82,8 @@ cargo:
       final env = BuildEnvironment(
         configuration: BuildConfiguration.release,
         crateOptions: crateOptions,
-        targetTempDir: targetTempDir,
-        manifestDir: manifestDir.path,
+        targetTempDir: path.relative(targetTempDir),
+        manifestDir: path.relative(manifestDir.path),
         crateInfo: CrateInfo(packageName: 'rust_lib_mumbleway'),
         isAndroid: false,
       );
@@ -102,13 +102,25 @@ cargo:
       };
       addTearDown(() => testRunCommandOverride = null);
 
-      await builder.build();
+      final artifacts = await builder.build();
 
       expect(calls, hasLength(1));
       expect(calls.single.executable, equals('rustup'));
       expect(calls.single.arguments.take(3).toList(),
           equals(['run', '1.100.0', 'cargo']));
       expect(calls.single.workingDirectory, equals(manifestDir.path));
+      expect(
+        artifacts,
+        path.join(targetTempDir, 'x86_64-unknown-linux-gnu', 'release'),
+      );
+      for (final (flag, value) in [
+        ('--manifest-path', path.join(manifestDir.path, 'Cargo.toml')),
+        ('--target-dir', targetTempDir),
+      ]) {
+        final index = calls.single.arguments.indexOf(flag);
+        expect(index, isNonNegative, reason: flag);
+        expect(calls.single.arguments[index + 1], value, reason: flag);
+      }
     });
 
     test('respects explicit toolchain in cargokit.yaml over rust-toolchain.toml',

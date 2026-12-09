@@ -11,11 +11,10 @@
 | #33 | merged |  | 875af73 | `claude/project-thread-kv4q76-nick-hint` | feat(app): say when the suggested username was made up |
 | #31 | merged |  | 6301bb8 | `claude/project-thread-kv4q76-short-build-dir` | fix(windows): build the Rust library from a short target dir |
 | #29 | closed |  | 239fcfb | `claude/project-thread-jly6v3-remote-unmute` | Tighten remote unmute: off by default, muter may undo for 10 min |
-| #19 | open | unstable | fb3eeb3 | `fix/bt-headset-reclaim` | Put the call back on a Bluetooth headset that comes back |
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
 
-Closed/merged: #13, #14, #17, #22, #30, #36, #42, #45, #46, #47, #50, #51, #52, #53, #55, #60, #62
+Closed/merged: #13, #14, #17, #19, #22, #30, #36, #42, #45, #46, #47, #50, #51, #52, #53, #55, #60, #62
 
 ## New comments since previous snapshot
 
@@ -105,6 +104,5 @@ Please include the regenerated locks and verify both crates with `--locked` on t
 - #25 open (0 comments, n1ghter): Remove the unused TFLite / YAMNet stack from the app
 - #23 open (0 comments, n1ghter): Passwords are stored in plain prefs and backed up; privacy.md says Keystore
 - #20 open (1 comments, n1ghter): Use case: MumbleWay for team car quests (Encounter)
-- #18 open (1 comments, n1ghter): Android: call falls back to the phone speaker after a headset recharge or server reconnect
 - #11 open (0 comments, trvkn): Publish downloadable releases
 - #6 open (0 comments, trvkn): Reconnect doesn't happen when the network comes back, it waits for the countdown

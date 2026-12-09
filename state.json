@@ -164,9 +164,9 @@
   "54": {
    "author": "n1ghter",
    "comments": 0,
-   "state": "open",
+   "state": "closed",
    "title": "Client identity can be lost or lock out every connection after a bad write",
-   "updated": "2026-11-27T23:17:24Z"
+   "updated": "2026-12-09T00:35:24Z"
   },
   "6": {
    "author": "trvkn",
@@ -615,14 +615,23 @@
     4728549017,
     4729566482,
     6093984274,
-    7238056001
+    7238056001,
+    7530807162
    ],
    "head": "4e342a0",
-   "mergeable": "dirty",
-   "new": [],
-   "state": "open",
+   "new": [
+    {
+     "at": "2026-12-08T20:48:33Z",
+     "author": "zavitax",
+     "body": "Closing without merging. A tagged release should represent a full release; we are not adopting a partial-release draft workflow here. The documentation and licensing cleanup was handled separately in #61.",
+     "id": 7530807162,
+     "kind": "comment",
+     "where": ""
+    }
+   ],
+   "state": "closed",
    "title": "docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases",
-   "updated": "2026-11-29T01:27:28Z"
+   "updated": "2026-12-08T20:48:35Z"
   },
   "50": {
    "branch": "fix/session-abort-sync-and-talking-timeout",
@@ -651,20 +660,10 @@
     7513637926
    ],
    "head": "6944365",
-   "mergeable": "dirty",
-   "new": [
-    {
-     "at": "2026-12-08T10:13:15Z",
-     "author": "zavitax",
-     "body": "We compared this refill policy with current main (7bfcb48), replaying 29 real recordings with the same audio and recorded speech decisions on both sides. At the middle threshold the replay estimated 161 of 167 onsets fully covered, up from 155. Varying the threshold gave 5 to 7 additional potentially covered openings. The mean buffer at a restart rose from 200.1 to 239.4 ms (about +39 ms); across blocks transmitted in both versions it rose from 200.1 to 201.8 ms (about +1.7 ms). Those are buffering measurements, not an intelligibility score.\r\n\r\nWe then rendered six matched blind A/B pairs for the openings identified at the middle threshold. I listened and did not hear an audible difference between A and B. The larger look-ahead is real, but this comparison did not show a listening benefit that would justify the added delay at speech restarts. Leaving this open and parked rather than merging it. The recordings were kept local.",
-     "id": 7513637926,
-     "kind": "comment",
-     "where": ""
-    }
-   ],
-   "state": "open",
+   "new": [],
+   "state": "closed",
    "title": "fix(audio): gate Paydown debt repayment and refill on speech",
-   "updated": "2026-12-08T10:13:15Z"
+   "updated": "2026-12-08T21:44:05Z"
   },
   "52": {
    "branch": "fix/android-scoped-mediasession",
@@ -676,11 +675,10 @@
     7292522300
    ],
    "head": "8939140",
-   "mergeable": "unstable",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "fix(android): scope MediaSession lifecycle to active calls",
-   "updated": "2026-12-08T18:38:37Z"
+   "updated": "2026-12-08T22:05:36Z"
   },
   "53": {
    "branch": "fix/ios-resume-session-rebuilt",
@@ -702,12 +700,11 @@
     7248794768,
     7286359840
    ],
-   "head": "583786c",
-   "mergeable": "clean",
+   "head": "a48be81",
    "new": [],
-   "state": "open",
+   "state": "merged",
    "title": "Keep the client identity instead of losing it to a bad write",
-   "updated": "2026-11-30T17:28:38Z"
+   "updated": "2026-12-09T00:35:23Z"
   },
   "60": {
    "branch": "fix/mute-lookahead",

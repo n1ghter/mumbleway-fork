@@ -3,10 +3,7 @@
 | PR | state | merge | head | branch | title |
 |---|---|---|---|---|---|
 | #61 | merged |  | 2c799ce | `docs/align-docs-licences-lockfiles` | docs: align docs and licences with code, drop unused aes-gcm |
-| #55 | open | clean | 583786c | `claude/project-thread-op3td3` | Keep the client identity instead of losing it to a bad write |
-| #52 | open | unstable | 8939140 | `fix/android-scoped-mediasession` | fix(android): scope MediaSession lifecycle to active calls |
-| #51 | open | dirty | 6944365 | `fix/paydown-speech-gated-refill` | fix(audio): gate Paydown debt repayment and refill on speech |
-| #49 | open | dirty | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
+| #49 | closed |  | 4e342a0 | `docs/fix-drift-licences-and-release-gate` | docs(ci): align FEC/latency/privacy/licences, drop .rej files & stage partial releases |
 | #48 | closed |  | 41b633f | `fix/secure-password-storage` | fix(security): store secrets in Android Keystore, Apple Keychain & Windows DPAPI |
 | #44 | merged |  | 08bfcdb | `fix/audio-paydown-rt-cpal` | fix(audio): reuse dehiss scratch buffers, drop idle preview & sync cpal docs |
 | #43 | merged |  | 1817008 | `fix/crypto-varint-net-hardening` | fix(core): harden OCB2 replay history, ResyncGuard, varints, UDP pings & proxy URLs |
@@ -18,7 +15,7 @@
 | #16 | closed |  | 27f843b | `claude/project-thread-s7z5ty-network` | Let a returning network cut the reconnect backoff short (#6, core half) |
 | #15 | merged |  | 41eea18 | `claude/project-thread-s7z5ty-reader` | Abort the control reader when a connection ends, and enable TCP keepalive (#10) |
 
-Closed/merged: #13, #14, #17, #22, #30, #36, #42, #45, #46, #47, #50, #53, #60, #62
+Closed/merged: #13, #14, #17, #22, #30, #36, #42, #45, #46, #47, #50, #51, #52, #53, #55, #60, #62
 
 ## New comments since previous snapshot
 
@@ -88,11 +85,9 @@ Thanks for working through the migration and failure cases. I'm declining this a
 
 If we revisit this, it should be an opt-in feature. Riders who choose it should be told how it affects backup and device moves; everyone else should be able to keep their existing credentials and behavior unchanged.
 
-### #51 comment  by zavitax at 2026-12-08T10:13:15Z
+### #49 comment  by zavitax at 2026-12-08T20:48:33Z
 
-We compared this refill policy with current main (7bfcb48), replaying 29 real recordings with the same audio and recorded speech decisions on both sides. At the middle threshold the replay estimated 161 of 167 onsets fully covered, up from 155. Varying the threshold gave 5 to 7 additional potentially covered openings. The mean buffer at a restart rose from 200.1 to 239.4 ms (about +39 ms); across blocks transmitted in both versions it rose from 200.1 to 201.8 ms (about +1.7 ms). Those are buffering measurements, not an intelligibility score.
-
-We then rendered six matched blind A/B pairs for the openings identified at the middle threshold. I listened and did not hear an audible difference between A and B. The larger look-ahead is real, but this comparison did not show a listening benefit that would justify the added delay at speech restarts. Leaving this open and parked rather than merging it. The recordings were kept local.
+Closing without merging. A tagged release should represent a full release; we are not adopting a partial-release draft workflow here. The documentation and licensing cleanup was handled separately in #61.
 
 ### #61 comment  by zavitax at 2026-11-30T21:07:15Z
 
@@ -104,7 +99,6 @@ Please include the regenerated locks and verify both crates with `--locked` on t
 
 ## Issues
 
-- #54 open (0 comments, n1ghter): Client identity can be lost or lock out every connection after a bad write
 - #41 open (0 comments, n1ghter): app/ffi: prune closed outgoing senders, scope Android MediaSession & propagate iOS sessionRebuilt
 - #40 open (0 comments, n1ghter): audio: reuse dehiss scratch buffers, drop idle preview chain, sync cpal docs & gate Paydown refill
 - #28 open (0 comments, n1ghter): Tagged release claims all stores even when some uploads failed

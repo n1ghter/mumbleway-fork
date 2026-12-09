@@ -60,6 +60,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 rcgen = "0.13"
 webpki-roots = "0.26"
+# Per-profile identity lock, without requiring the Rust 1.89 file-lock API.
+fs4 = "0.13.1"
 
 # --- protocol --------------------------------------------------------------
 prost = "0.13"

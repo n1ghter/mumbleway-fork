@@ -167,6 +167,7 @@
   "usernameMissing": "Enter a username",
   "passwordOptional": "Password (optional)",
   "passwordHelp": "Only if the server requires one",
+  "usernameGenerated": "Made-up name: this device did not offer a usable one. Change it to your own so others know who you are.",
   "addingServer": "Adding…",
   "quickerWays": "Quicker ways to add a server",
   "browsePublic": "Browse public",
@@ -264,6 +265,8 @@
   "buttonActionToggleMute": "Toggle mute",
   "buttonActionToggleDeafen": "Toggle deafen",
   "floatingWindow": "Show floating call window",
+  "floatingPermissionMissing": "Display over other apps is not allowed, so the window cannot appear.",
+  "floatingPermissionGrant": "Allow",
   "identityFingerprint": "Your certificate fingerprint",
   "voiceCommunication": "Claim the microphone",
   "voiceCommunicationBody": "Hands the microphone to the phone's own call processing. On Android this also stops other apps recording at the same time — a navigation app listening for voice commands can otherwise leave you inaudible. On both, the phone may then apply its own echo cancelling, noise suppression and volume levelling, which MumbleWay already does itself. Try it and listen: on one iPhone it made speech loud and harsh.",
@@ -416,6 +419,18 @@
   "qrCarriesPassword": "This code contains the password. Anyone who can see it — including over your shoulder, or in a photograph — can connect as you.",
   "shareQrImage": "Share the code",
   "qrCouldNotRender": "The code could not be drawn.",
+  "saveQrImage": "Save as…",
+  "copyInviteLink": "Copy invite link",
+  "inviteLinkCopied": "Invite link copied to the clipboard.",
+  "qrSavedTo": "Code saved: {path}",
+  "@qrSavedTo": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "showInFolder": "Show",
   "joinMeOn": "Join me on {name}",
   "@joinMeOn": {
     "description": "Subject line when sharing an invite.",
@@ -434,6 +449,17 @@
   "qrPointAtCode": "Point the camera at the code",
   "jitterBuffer": "Incoming audio buffer",
   "jitterBufferBody": "How much of what others say is held back before it is played. More buffer rides out a patchy signal without gaps; less means you hear them sooner. MumbleWay adds to it by itself when a link starts losing packets, and comes back down to this. Raise it if the playback gaps counter in Diagnostics keeps climbing.",
+  "voiceBitrate": "Voice bitrate",
+  "voiceBitrateAuto": "Choose automatically",
+  "voiceBitrateAutoNow": "Auto, now {kbps} kbit/s",
+  "@voiceBitrateAutoNow": {
+    "placeholders": {
+      "kbps": {
+        "type": "int"
+      }
+    }
+  },
+  "voiceBitrateBody": "How many bits a second your voice is sent with. Automatic starts at 32 kbit/s, climbs to 48 on a clean link and steps down when the server reports your packets going missing, the round trip growing, or voice falling back to TCP. A higher bitrate is a clearer voice and more mobile data: about 17 MB per hour of talking at 24 kbit/s, 27 MB at 48. The server's own limit always applies on top.",
   "milliseconds": "{ms} ms",
   "@milliseconds": {
     "description": "A duration in milliseconds, shown beside a slider.",
@@ -857,6 +883,7 @@
   "actionToggleDeafen": "Deafen / undeafen",
   "buttonsIosNote": "A Bluetooth remote reports its media buttons as a tap, never as a hold, so push-to-talk (hold) cannot work from one. Use the toggle action instead. While a media button is bound, the remote controls MumbleWay rather than your music app.",
   "remoteListening": "Listening for a remote",
+  "remoteIdle": "Not listening for a remote",
   "remoteNothingYet": "no button received yet",
   "remoteLastButton": "last button: {name}",
   "@remoteLastButton": {
@@ -1432,5 +1459,9 @@
       }
     }
   },
-  "pocketBlockedByPushToTalk": "Unavailable while the microphone mode is push to talk: a button cannot be instant if the microphone is closed until you tap. Choose voice activated or open mic first."
+  "pocketBlockedByPushToTalk": "Unavailable while the microphone mode is push to talk: a button cannot be instant if the microphone is closed until you tap. Choose voice activated or open mic first.",
+  "globalHotkey": "Global",
+  "globalHotkeyTooltip": "Work even when MumbleWay is in the background",
+  "globalHotkeyUnavailable": "Not working in the background: the system or another app already uses this shortcut",
+  "globalHotkeyRequiresModifier": "Global hotkeys require a modifier or an F-key"
 }

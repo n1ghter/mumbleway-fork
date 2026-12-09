@@ -27,6 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::adaptive::{AutoBitrate, BitrateMode, LinkReport};
 use super::clipguard::ClipGuard;
 use super::codec::{Quality, VoiceEncoder, FRAME_SAMPLES, SEQ_UNITS_PER_FRAME};
 use super::deepfilter::Enhancer;
@@ -345,6 +346,58 @@ const REVERB_WET: f32 = 0.16;
 /// dead. See where it is used for why there is a floor at all.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Try long enough for an iOS hands-free route to settle, not for the lifetime
+/// of a call whose device really is gone.
+const REOPEN_RETRIES: u8 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReopenTarget {
+    Pair,
+    TapInput,
+}
+
+#[derive(Clone, Copy)]
+struct FailedReopen {
+    generation: u64,
+    target: ReopenTarget,
+    remaining: u8,
+    due: Instant,
+}
+
+impl FailedReopen {
+    fn schedule(
+        previous: Option<Self>,
+        generation: u64,
+        target: ReopenTarget,
+        now: Instant,
+    ) -> Option<Self> {
+        let remaining = previous
+            .filter(|retry| retry.target == target && retry.generation == generation)
+            .map_or(REOPEN_RETRIES, |retry| retry.remaining - 1);
+        (remaining != 0).then_some(Self {
+            generation,
+            target,
+            remaining,
+            due: now + REOPEN_INTERVAL,
+        })
+    }
+
+    fn delay(
+        self,
+        generation: u64,
+        audio_wanted: bool,
+        tap_input_wanted: bool,
+        now: Instant,
+    ) -> Option<Duration> {
+        // A close, or a newer device/capture request, beats the retry. In
+        // particular a disconnected call must never take its microphone back.
+        (audio_wanted
+            && generation == self.generation
+            && (self.target == ReopenTarget::Pair || tap_input_wanted))
+            .then(|| self.due.saturating_duration_since(now))
+    }
+}
+
 /// How long the capture stream may go without delivering a buffer before it is
 /// treated as dead.
 ///
@@ -573,6 +626,24 @@ impl OnsetDelay {
     }
 }
 
+/// Runs one block through the voice-activation look-ahead and reports whether
+/// it is still priming, in which case nothing may be sent.
+///
+/// **Nothing captured under mute enters the line.** The look-ahead holds up to
+/// 240 ms; anything pushed into it while muted would be what the open gate
+/// emits first after unmute — speech the rider muted to keep private. So mute
+/// drops whatever the line held and feeds it nothing, and after unmute it
+/// re-primes from fresh audio: the first words are delayed, never replaced.
+fn delay_for_transmit(delay: &mut Paydown, block: &mut [f32], muted: bool) -> bool {
+    if muted {
+        if !delay.is_empty() {
+            delay.clear();
+        }
+        return false;
+    }
+    !delay.shift(block)
+}
+
 /// Shared state between the callbacks, the worker and the API layer.
 pub struct AudioShared {
     /// Raw mono 48 kHz samples captured from the microphone.
@@ -672,6 +743,12 @@ pub struct AudioShared {
     /// acts. A flag as well as a generation bump so that a device reporting the
     /// same failure repeatedly asks once.
     reopen_pending: AtomicBool,
+    /// iOS has yielded the audio session to another system activity. Keep
+    /// the call's intent, but do not attempt to open hardware until it ends.
+    platform_interrupted: AtomicBool,
+    /// Odd while an interruption has made playout unavailable. The value also
+    /// invalidates a frame the mixer decoded concurrently with that boundary.
+    interruption_playout_epoch: AtomicU64,
 
     /// Bumped by every capture callback, watched by the device thread.
     ///
@@ -756,6 +833,17 @@ pub struct AudioShared {
     /// per second; 0 when none of them said. Written by the session layer, read
     /// by the capture worker. See [`super::bandwidth`].
     bandwidth_cap_bps: AtomicU32,
+    /// What this engine would send if no server capped it: the bitrate of
+    /// [`AudioConfig::quality`]. Seeded by [`AudioEngine::start`].
+    ///
+    /// It used to be [`super::bandwidth::preferred_bps`], a constant for
+    /// `Balanced`, which the worker's first budget poll then wrote over the
+    /// encoder — so `High` and `Low` lasted exactly one block and every rider
+    /// sent 24 kbit/s whatever they had chosen.
+    preferred_bitrate_bps: AtomicU32,
+    /// Whether [`Self::preferred_bitrate_bps`] is the rider's fixed number or
+    /// follows the link, and the state of the latter. See [`super::adaptive`].
+    bitrate_mode: Mutex<(BitrateMode, AutoBitrate)>,
     /// What the encoder is actually set to, published for the interface: a
     /// rider whose quality has been reduced by a server should be able to see
     /// that rather than wonder.
@@ -1332,7 +1420,11 @@ pub fn render_cue(cue: AudioCue) -> Vec<f32> {
 /// which is what gives the release cue its squelch tail — a pure tone alone
 /// sounds like a doorbell rather than a radio.
 fn render_segments(segments: &[(f32, u32)], amplitude: f32) -> Vec<f32> {
-    let mut out = Vec::new();
+    let total: usize = segments
+        .iter()
+        .map(|&(_, millis)| (SAMPLE_RATE as u64 * millis as u64 / 1000) as usize)
+        .sum();
+    let mut out = Vec::with_capacity(total);
     // Deterministic, so a cue sounds identical every time and the tests can
     // assert on it.
     let mut rng: u32 = 0x9E37_79B9;
@@ -1366,30 +1458,67 @@ fn render_segments(segments: &[(f32, u32)], amplitude: f32) -> Vec<f32> {
     out
 }
 
+/// How long `"mw-preview"` keeps the second capture chain alive after the last
+/// block before dropping the ~40 MB ONNX model and exiting.
+const PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Runs previewed audio through a capture chain of its own.
 ///
 /// Owns the chain outright, because `DfTract` holds `Rc`s and cannot be shared
 /// between threads at all. Ends when the sender is dropped — which is what
-/// [`AudioShared::preview_reset_chain`] does — or when a newer generation has
-/// taken over.
+/// [`AudioShared::preview_reset_chain`] does — when a newer generation has
+/// taken over, or after [`PREVIEW_IDLE_TIMEOUT`] of inactivity.
 fn preview_worker(
     shared: Arc<AudioShared>,
     rx: std::sync::mpsc::Receiver<Vec<f32>>,
     generation: u64,
 ) {
-    let mut chain = PreviewChain::new(shared.noise_profile());
+    preview_worker_with_timeout(shared, rx, generation, PREVIEW_IDLE_TIMEOUT);
+}
+
+fn preview_worker_with_timeout(
+    shared: Arc<AudioShared>,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    generation: u64,
+    idle_timeout: Duration,
+) {
+    let mut chain: Option<PreviewChain> = None;
     let mut out: Vec<f32> = Vec::with_capacity(FRAME_SIZE * 8);
 
-    while let Ok(input) = rx.recv() {
+    loop {
+        let input = match rx.recv_timeout(idle_timeout) {
+            Ok(input) => input,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Drop the heavy Enhancer and CaptureProcessor outside the lock.
+                chain = None;
+                let mut guard = shared.preview_tx.lock();
+                if shared.preview_generation.load(Ordering::Acquire) != generation
+                    || !shared.is_running()
+                {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(input) => input,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        *guard = None;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        };
         let handed = input.len();
         // Checked before the work and again before the queue: a listener who
         // seeks while a block is in flight must not hear where they were.
         if shared.preview_generation.load(Ordering::Acquire) != generation {
             break;
         }
-        chain.set_profile(shared.noise_profile());
+        let profile = shared.noise_profile();
+        let active = chain.get_or_insert_with(|| PreviewChain::new(profile));
+        active.set_profile(profile);
         out.clear();
-        chain.process(&input, &mut out);
+        active.process(&input, &mut out);
 
         if shared.preview_generation.load(Ordering::Acquire) == generation {
             let mut q = shared.preview_queue.lock();
@@ -1441,6 +1570,8 @@ impl AudioShared {
             // asking for it. See `capture_wanted`.
             capture_wanted: AtomicBool::new(true),
             reopen_pending: AtomicBool::new(false),
+            platform_interrupted: AtomicBool::new(false),
+            interruption_playout_epoch: AtomicU64::new(0),
             capture_ticks: AtomicU64::new(0),
             playing_speakers: AtomicU32::new(0),
             jitter_target_frames: AtomicUsize::new(DEFAULT_TARGET_FRAMES),
@@ -1480,7 +1611,9 @@ impl AudioShared {
             inbound_loss_pct: AtomicU32::new(0),
             loss_mark: Mutex::new((0, 0)),
             bandwidth_cap_bps: AtomicU32::new(0),
-            encoder_bitrate_bps: AtomicU32::new(super::bandwidth::preferred_bps()),
+            preferred_bitrate_bps: AtomicU32::new(super::adaptive::AUTO_START_BPS),
+            bitrate_mode: Mutex::new((BitrateMode::Auto, AutoBitrate::default())),
+            encoder_bitrate_bps: AtomicU32::new(super::adaptive::AUTO_START_BPS),
             underrun_samples: AtomicU64::new(0),
             capture_dropped_samples: AtomicU64::new(0),
             active_speakers: AtomicU32::new(0),
@@ -1624,9 +1757,9 @@ impl AudioShared {
 
         let observed = dropped as f32 / total as f32 * 100.0;
         let previous = self.inbound_loss_pct.load(Ordering::Relaxed) as f32;
-        // Rises quickly and falls slowly. Under-protecting the moment a link
-        // goes bad costs words; over-protecting for a few seconds after it
-        // recovers costs a little quality nobody notices.
+        // Rises quickly and falls slowly. Kept as a smoothed loss estimate for
+        // diagnostics and any future ceiling; FEC protection itself is pinned
+        // at 100% (`MIN_PROTECTION_PCT = MAX_PROTECTION_PCT = 100`).
         let glide = if observed > previous { 0.5 } else { 0.15 };
         let next = previous + (observed - previous) * glide;
         self.inbound_loss_pct
@@ -1657,7 +1790,66 @@ impl AudioShared {
 
     /// What the encoder should be set to right now, and why.
     pub fn bitrate_budget(&self) -> super::bandwidth::Budget {
-        super::bandwidth::fit(self.bandwidth_cap_bps(), super::bandwidth::preferred_bps())
+        super::bandwidth::fit(self.bandwidth_cap_bps(), self.preferred_bitrate_bps())
+    }
+
+    /// Sets what to send when no server caps it, from the rider's quality.
+    pub fn set_quality(&self, quality: Quality) {
+        self.set_bitrate_mode(BitrateMode::Fixed(quality.bitrate() as u32));
+    }
+
+    /// Fixes the bitrate, or hands it to the link. A server's cap still
+    /// applies on top of either — see [`Self::bitrate_budget`].
+    ///
+    /// The rate is published while the mode lock is held, here and in
+    /// [`Self::report_link`], so an Auto update already in flight cannot land
+    /// after a rider's fixed choice and stay in force.
+    pub fn set_bitrate_mode(&self, mode: BitrateMode) {
+        let mut m = self.bitrate_mode.lock();
+        m.0 = mode;
+        let bps = match mode {
+            BitrateMode::Fixed(bps) => bps,
+            BitrateMode::Auto => m.1.bps(),
+        };
+        self.set_preferred_bitrate(bps);
+    }
+
+    /// The mode last set by [`Self::set_bitrate_mode`].
+    pub fn bitrate_mode(&self) -> BitrateMode {
+        self.bitrate_mode.lock().0
+    }
+
+    /// Hands "Auto" the latest account of our outgoing link.
+    ///
+    /// Called by the session layer whenever a server reports on our own
+    /// connection. A fixed choice ignores rate changes, but switching to Auto
+    /// must immediately respect an already-active TCP ceiling.
+    pub fn report_link(&self, link: LinkReport) -> u32 {
+        let mut m = self.bitrate_mode.lock();
+        let now = Instant::now();
+        let bps = match m.0 {
+            BitrateMode::Fixed(bps) => {
+                m.1.note_transport(now, link.tunnelled);
+                return bps;
+            }
+            BitrateMode::Auto => m.1.update(now, link),
+        };
+        self.set_preferred_bitrate(bps);
+        bps
+    }
+
+    fn set_preferred_bitrate(&self, bps: u32) {
+        self.preferred_bitrate_bps.store(bps, Ordering::Relaxed);
+        // Until the worker applies a cap, this is also what the encoder runs
+        // at, and the interface should not report the default meanwhile.
+        if self.bandwidth_cap_bps().is_none() {
+            self.note_encoder_bitrate(bps);
+        }
+    }
+
+    /// What would be sent if no server capped it.
+    pub fn preferred_bitrate_bps(&self) -> u32 {
+        self.preferred_bitrate_bps.load(Ordering::Relaxed)
     }
 
     /// What the encoder is set to, as the worker last applied it.
@@ -1669,13 +1861,11 @@ impl AudioShared {
         self.encoder_bitrate_bps.store(bps, Ordering::Relaxed);
     }
 
-    /// How much loss the encoder should be spending bits to protect against.
+    /// Expected packet-loss protection the encoder should use, in percent.
     ///
-    /// Quantised, and with a floor. Quantised because a wobbling estimate
-    /// would otherwise reconfigure the encoder every block for a difference of
-    /// one percent. Floored because a mobile link that is losing nothing this
-    /// second is not a link that will keep losing nothing, and the cheapest
-    /// moment to have bought protection is before it was needed.
+    /// Pinned at 100% (`MIN_PROTECTION_PCT = MAX_PROTECTION_PCT = 100`) rather
+    /// than adapting dynamically to [`Self::inbound_loss_percent`]; see
+    /// [`MIN_PROTECTION_PCT`] for the measurements behind this.
     pub fn protection_percent(&self) -> u8 {
         let loss = self.inbound_loss_percent();
         let stepped = (loss.saturating_add(PROTECTION_STEP / 2) / PROTECTION_STEP)
@@ -2477,7 +2667,8 @@ impl AudioShared {
     /// `slot` identifies which server the packet came from, so that concurrent
     /// sessions cannot collide on session id.
     pub fn push_incoming(&self, slot: u16, packet: &VoicePacket) {
-        if self.deafened.load(Ordering::Relaxed) {
+        let epoch = self.interruption_playout_epoch.load(Ordering::Acquire);
+        if self.deafened.load(Ordering::Relaxed) || epoch & 1 != 0 {
             return;
         }
         let Some(session) = packet.session else {
@@ -2485,6 +2676,9 @@ impl AudioShared {
         };
         let key = stream_key(slot, session);
         let mut speakers = self.speakers.lock();
+        if self.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let buf = match speakers.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => match SpeakerBuffer::new() {
@@ -2502,6 +2696,9 @@ impl AudioShared {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        // Tear down any active preview worker immediately rather than waiting
+        // for its idle timeout, breaking the `Arc<AudioShared>` reference cycle.
+        self.preview_reset_chain();
         // Both threads are asleep on a condvar by design, so setting the flag
         // alone leaves them there until their timeout expires. Waking them is
         // what makes shutdown prompt rather than eventual.
@@ -2585,6 +2782,10 @@ impl AudioShared {
         self.tap_enabled.load(Ordering::Acquire)
     }
 
+    fn tap_input_wanted(&self) -> bool {
+        self.tap_detection_enabled() && !self.capture_wanted()
+    }
+
     /// What the tap detector is seeing.
     pub fn tap_stats(&self) -> crate::audio::tap_stats::AcousticStats {
         self.tap_phone.lock().stats()
@@ -2646,7 +2847,7 @@ impl AudioShared {
         }
         // Nothing to rebuild until the devices are wanted at all; the next open
         // reads the flag.
-        if !self.audio_wanted() {
+        if !self.audio_wanted() || self.platform_interrupted() {
             return false;
         }
         // Cleared before the request rather than after the answer, for the
@@ -2715,15 +2916,68 @@ impl AudioShared {
     pub fn request_reopen(&self) {
         // A stream that errors on the way down, after the devices were given
         // back on purpose, is not a fault to recover from.
-        if !self.audio_wanted() {
+        if !self.audio_wanted() || self.platform_interrupted() {
+            return;
+        }
+        let _guard = self.device_wake.lock();
+        if !self.audio_wanted() || self.platform_interrupted() {
             return;
         }
         if self.reopen_pending.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _guard = self.device_wake.lock();
         self.device_generation.fetch_add(1, Ordering::Release);
         self.device_changed.notify_all();
+    }
+
+    fn platform_interrupted(&self) -> bool {
+        self.platform_interrupted.load(Ordering::Acquire)
+    }
+
+    /// Suspends hardware recovery while Siri or a phone call owns iOS audio.
+    /// An ending interruption wakes the worker only to reconcile current
+    /// intent, not the capture request that was active when it started.
+    pub fn set_platform_audio_interrupted(&self, interrupted: bool) {
+        let _guard = self.device_wake.lock();
+        if self
+            .platform_interrupted
+            .swap(interrupted, Ordering::AcqRel)
+            == interrupted
+        {
+            return;
+        }
+        if interrupted {
+            let epoch = self.interruption_playout_epoch.load(Ordering::Relaxed);
+            if epoch & 1 == 0 {
+                self.interruption_playout_epoch
+                    .fetch_add(1, Ordering::Release);
+            }
+            // Both the jitter buffers and already mixed PCM are now stale.
+            // Do not feed either from the wire until playback actually opens.
+            self.discard_in_flight();
+            self.reverb.lock().reset();
+        }
+        self.reopen_pending
+            .store(!interrupted && self.audio_wanted(), Ordering::Release);
+        self.device_generation.fetch_add(1, Ordering::Release);
+        self.device_changed.notify_all();
+    }
+
+    fn finish_interrupted_playout(&self, generation: u64) {
+        // Most successful opens are not coming back from an interruption.
+        if self.interruption_playout_epoch.load(Ordering::Relaxed) & 1 == 0 {
+            return;
+        }
+        let _guard = self.device_wake.lock();
+        if self.audio_wanted()
+            && !self.platform_interrupted()
+            && self.device_generation() == generation
+            && self.interruption_playout_epoch.load(Ordering::Relaxed) & 1 != 0
+        {
+            self.interruption_playout_epoch
+                .fetch_add(1, Ordering::Release);
+            tracing::info!("interruption playback resumed with fresh audio");
+        }
     }
 
     /// Whether this pass of the device thread is a recovery, clearing the flag.
@@ -2805,8 +3059,18 @@ pub fn stream_key(slot: u16, session: u32) -> u64 {
 /// Split out so it can be tested without any audio hardware.
 pub fn mix_speakers(shared: &AudioShared, scratch: &mut Vec<f32>, mixed: &mut Vec<f32>) {
     mixed.clear();
+    let epoch = shared.interruption_playout_epoch.load(Ordering::Acquire);
+    if epoch & 1 != 0 {
+        return;
+    }
+    if scratch.len() != FRAME_SAMPLES {
+        scratch.resize(FRAME_SAMPLES, 0.0);
+    }
 
     let mut speakers = shared.speakers.lock();
+    if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let mut active = 0usize;
 
     let normalise = shared.normalise_levels_enabled();
@@ -2823,11 +3087,11 @@ pub fn mix_speakers(shared: &AudioShared, scratch: &mut Vec<f32>, mixed: &mut Ve
             buf.note_waiting();
             return true;
         }
-        // Mix exactly what was decoded. Mixing the whole scratch buffer
-        // regardless would append whatever the previous frame left in its tail
-        // whenever a packet is shorter than the buffer, which is heard as a
-        // hiss riding under everything.
-        if let Some(n) = buf.pop(scratch) {
+        // Mix only what `pop_samples` returned. Mixing the whole scratch slice
+        // regardless would append whatever the previous speaker left in its
+        // tail whenever a stream ends mid-frame, heard as a hiss underneath.
+        let n = buf.pop_samples(scratch);
+        if n > 0 {
             if mixed.len() < n {
                 mixed.resize(n, 0.0);
             }
@@ -2885,11 +3149,18 @@ pub fn mix_speakers(shared: &AudioShared, scratch: &mut Vec<f32>, mixed: &mut Ve
     // Applied to the mixed voices and nothing else: cues and the loopback
     // monitor join further downstream, and neither wants a room around it.
     if shared.reverb_enabled() {
-        shared.reverb.lock().process(mixed);
+        let mut reverb = shared.reverb.lock();
+        if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+            mixed.clear();
+            return;
+        }
+        reverb.process(mixed);
     }
 
     let mut q = shared.playback_queue.lock();
-    if q.len() + mixed.len() <= MAX_QUEUED_OUTPUT_SAMPLES {
+    if shared.interruption_playout_epoch.load(Ordering::Acquire) != epoch {
+        mixed.clear();
+    } else if q.len() + mixed.len() <= MAX_QUEUED_OUTPUT_SAMPLES {
         q.extend(mixed.iter().copied());
     }
 }
@@ -3099,6 +3370,7 @@ impl AudioEngine {
         // rather than being read out of the config by the capture loop.
         shared.set_transmit_mode(config.transmit_mode);
         shared.set_noise_profile(config.noise_profile);
+        shared.set_quality(config.quality);
         // Seed the request with the starting choice so `devices()` reports it.
         *shared.device_request.lock() = (config.input_device.clone(), config.output_device.clone());
 
@@ -3121,12 +3393,41 @@ impl AudioEngine {
                 // to run so that a request arriving before the thread was
                 // scheduled is not slept through.
                 let mut applied = u64::MAX;
-                let mut opened_at: Option<std::time::Instant> = None;
+                let mut opened_at: Option<Instant> = None;
                 let mut last_ticks = 0u64;
+                let mut failed_reopen: Option<FailedReopen> = None;
 
                 while dev_shared.is_running() {
                     let generation = dev_shared.device_generation();
-                    if generation != applied {
+                    if dev_shared.platform_interrupted() {
+                        if streams.take().is_some() {
+                            tracing::info!("audio streams suspended for platform interruption");
+                        }
+                        if generation != applied && !dev_shared.audio_wanted() {
+                            dev_shared.discard_in_flight();
+                        }
+                        opened_at = None;
+                        last_ticks = 0;
+                        failed_reopen = None;
+                        applied = generation;
+                        dev_shared.await_device_change(applied, IDLE_WAKE);
+                        continue;
+                    }
+                    let retry_delay = failed_reopen.and_then(|retry| {
+                        retry.delay(
+                            generation,
+                            dev_shared.audio_wanted(),
+                            dev_shared.tap_input_wanted(),
+                            Instant::now(),
+                        )
+                    });
+                    if retry_delay.is_none() {
+                        failed_reopen = None;
+                    }
+                    let retry_due = retry_delay == Some(Duration::ZERO);
+                    let pair_retry_due =
+                        retry_due && failed_reopen.is_some_and(|r| r.target == ReopenTarget::Pair);
+                    if generation != applied || pair_retry_due {
                         applied = generation;
 
                         // A rebuild asked for by a dying stream can be asked
@@ -3138,7 +3439,8 @@ impl AudioEngine {
                         // that is already in trouble. Only recoveries wait; a
                         // rider changing the device in a dropdown is answered
                         // immediately, which is the case anyone is watching.
-                        if dev_shared.take_reopen_request() {
+                        let reopening = pair_retry_due || dev_shared.take_reopen_request();
+                        if reopening && !pair_retry_due {
                             if let Some(at) = opened_at {
                                 if let Some(left) = REOPEN_INTERVAL.checked_sub(at.elapsed()) {
                                     std::thread::sleep(left);
@@ -3150,17 +3452,43 @@ impl AudioEngine {
                         config.input_device = input;
                         config.output_device = output;
 
+                        // The reopen throttle can overlap an interruption.
+                        // Re-read the platform owner before touching devices.
+                        if dev_shared.platform_interrupted() {
+                            continue;
+                        }
+
                         // Always closed first, whether this is a shutdown or a
                         // change of device: some drivers, and most Bluetooth
                         // headsets, allow only one exclusive client.
                         streams = None;
 
                         if dev_shared.audio_wanted() {
+                            if pair_retry_due {
+                                tracing::info!("retrying audio reopen after route failure");
+                            }
                             match build_streams(&config, &dev_shared) {
                                 Ok(s) => {
                                     tracing::info!("audio streams open");
+                                    // Playback may reopen before iOS gives the
+                                    // phone mic back. Keep the output playing
+                                    // and retry only the missing tap input.
+                                    failed_reopen = if cfg!(target_os = "ios")
+                                        && s.0.is_none()
+                                        && dev_shared.tap_input_wanted()
+                                    {
+                                        FailedReopen::schedule(
+                                            None,
+                                            generation,
+                                            ReopenTarget::TapInput,
+                                            Instant::now(),
+                                        )
+                                    } else {
+                                        None
+                                    };
                                     streams = Some(s);
-                                    opened_at = Some(std::time::Instant::now());
+                                    opened_at = Some(Instant::now());
+                                    dev_shared.finish_interrupted_playout(generation);
                                     dev_shared.publish_open(Ok(()));
                                 }
                                 Err(e) => {
@@ -3169,12 +3497,66 @@ impl AudioEngine {
                                     // choose another instead of restarting.
                                     tracing::error!("audio device refused to open: {e}");
                                     dev_shared.publish_open(Err(e.to_string()));
+                                    // On iOS an interruption can end before
+                                    // the HFP route has any input channels.
+                                    // The failed reopen leaves *no* stream to
+                                    // report the next change, and the capture
+                                    // watchdog needs an existing stream.
+                                    // Retry recovery only: a deliberate open
+                                    // still reports its failure immediately.
+                                    if cfg!(target_os = "ios") && reopening {
+                                        failed_reopen = FailedReopen::schedule(
+                                            failed_reopen,
+                                            generation,
+                                            ReopenTarget::Pair,
+                                            Instant::now(),
+                                        );
+                                    }
                                 }
                             }
                         } else {
                             tracing::info!("audio streams closed");
                             opened_at = None;
+                            failed_reopen = None;
                             dev_shared.discard_in_flight();
+                        }
+                    } else if retry_due {
+                        if !dev_shared.audio_wanted()
+                            || !dev_shared.tap_input_wanted()
+                            || dev_shared.platform_interrupted()
+                            || dev_shared.device_generation() != generation
+                        {
+                            failed_reopen = None;
+                        } else if let Some((input @ None, _output)) = streams.as_mut() {
+                            // Do not change the AVAudioSession category or
+                            // replace the output. iOS listening already asks
+                            // for the phone's input and excludes hands-free.
+                            // If a non-phone route is still reported, wait
+                            // without trying to open it.
+                            if dev_shared.phone_mic() {
+                                match start_tap_input(&config, &dev_shared) {
+                                    Ok(stream) => {
+                                        *input = Some(stream);
+                                        opened_at = Some(Instant::now());
+                                        tracing::info!(
+                                            "tap input restored without reopening playback"
+                                        );
+                                    }
+                                    Err(e) => tracing::info!("tap input not ready: {e}"),
+                                }
+                            }
+                            failed_reopen = if input.is_none() {
+                                FailedReopen::schedule(
+                                    failed_reopen,
+                                    generation,
+                                    ReopenTarget::TapInput,
+                                    Instant::now(),
+                                )
+                            } else {
+                                None
+                            };
+                        } else {
+                            failed_reopen = None;
                         }
                     }
 
@@ -3194,11 +3576,9 @@ impl AudioEngine {
                     // without one means the stream is gone, not that the rider
                     // is quiet.
                     //
-                    // **Only while there is a capture stream to be watching.**
-                    // In the listening state the callbacks are not merely quiet,
-                    // there are none — so this would find no ticks every second
-                    // and rebuild the pair for ever, which is the loop that
-                    // would have made the whole feature look like a device fault.
+                    // Watch an existing input stream, including the phone's
+                    // tap input while listening. An output-only reopen has
+                    // no input callbacks to time; it is handled above.
                     let capturing = streams
                         .as_ref()
                         .map(|(input, _)| input.is_some())
@@ -3224,12 +3604,23 @@ impl AudioEngine {
                     // devices shut there is nothing to watch, so it goes back
                     // to sleeping properly rather than waking every second for
                     // the life of an app that is not in a call.
-                    let idle = if dev_shared.audio_wanted() {
+                    let audio_wanted = dev_shared.audio_wanted();
+                    let idle = if audio_wanted {
                         CAPTURE_WATCHDOG
                     } else {
                         IDLE_WAKE
                     };
-                    dev_shared.await_device_change(applied, idle);
+                    let wait = failed_reopen
+                        .and_then(|retry| {
+                            retry.delay(
+                                applied,
+                                audio_wanted,
+                                dev_shared.tap_input_wanted(),
+                                Instant::now(),
+                            )
+                        })
+                        .unwrap_or(idle);
+                    dev_shared.await_device_change(applied, wait);
                 }
                 tracing::info!("audio thread stopping, closing its streams");
                 drop(streams);
@@ -3462,6 +3853,14 @@ fn build_input_stream(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result
             None,
         )
         .map_err(|e| CoreError::Audio(format!("building input stream: {e}")))
+}
+
+fn start_tap_input(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result<cpal::Stream> {
+    let stream = build_input_stream(config, shared)?;
+    stream
+        .play()
+        .map_err(|e| CoreError::Audio(format!("starting tap input: {e}")))?;
+    Ok(stream)
 }
 
 fn build_streams(config: &AudioConfig, shared: &Arc<AudioShared>) -> Result<Streams> {
@@ -4243,7 +4642,7 @@ where
             // and cost 80 ms of every conversation.
             let mut priming = false;
             if mode == TransmitMode::VoiceActivity {
-                priming = !onset_delay.shift(&mut block);
+                priming = delay_for_transmit(&mut onset_delay, &mut block, shared.is_muted());
             } else if !onset_delay.is_empty() {
                 onset_delay.clear();
             }
@@ -4455,16 +4854,10 @@ where
 
             frame.extend_from_slice(&block);
             if frame.len() >= FRAME_SAMPLES {
-                // Match the encoder's protection to what the link is doing.
-                //
-                // It was set to 10% once, at construction, and never touched
-                // again — which is the wrong number twice over. On a clean
-                // link it spends bits on a recovery nobody collects, making
-                // every packet slightly worse for nothing; under a bridge it
-                // spends 10% of protection against 40% of loss, which is not
-                // enough to matter. See `protection_percent` for what the
-                // number means and `inbound_loss_pct` for the substitution it
-                // rests on.
+                // Apply `shared.protection_percent()`, which is pinned at 100%
+                // expected packet-loss protection (`MIN_PROTECTION_PCT =
+                // MAX_PROTECTION_PCT = 100`) rather than adapting dynamically
+                // to link loss; see `MIN_PROTECTION_PCT` for why.
                 let want = shared.protection_percent();
                 if want != protection && encoder.set_packet_loss_perc(want).is_ok() {
                     protection = want;
@@ -4489,7 +4882,9 @@ where
                 } else if was_transmitting {
                     // Send one terminator so the far end closes the stream
                     // immediately instead of waiting for its jitter buffer to
-                    // time out.
+                    // time out. Then silence ceases sending until the gate
+                    // reopens (Opus DTX is not enabled; in Voice-activated
+                    // mode this occurs once the 1000 ms VAD hangover closes).
                     // A const, not an allocation. This runs at the end of
                     // every phrase — dozens of times a minute on voice
                     // activation — and it was allocating a frame of silence
@@ -4624,6 +5019,43 @@ mod tests {
     use super::*;
     use crate::audio::codec::{Quality, VoiceEncoder};
 
+    #[test]
+    fn audio_captured_under_mute_never_reaches_the_output() {
+        const BLOCK: usize = 480;
+        const BEFORE: f32 = 0.1;
+        const DURING: f32 = 0.2;
+        const AFTER: f32 = 0.3;
+        let mut delay = Paydown::new();
+        let mut sent_before = false;
+        // Talk long enough to prime the line and send.
+        for _ in 0..60 {
+            let mut b = vec![BEFORE; BLOCK];
+            if !delay_for_transmit(&mut delay, &mut b, false) {
+                sent_before = true;
+            }
+        }
+        assert!(sent_before, "the line never primed");
+        // Muted: whatever comes out is not sent, and nothing goes in.
+        for _ in 0..30 {
+            let mut b = vec![DURING; BLOCK];
+            assert!(!delay_for_transmit(&mut delay, &mut b, true));
+        }
+        assert!(delay.is_empty(), "muted audio was kept in the look-ahead");
+        // Unmuted and talking: only post-unmute audio may come out.
+        let mut emitted = 0usize;
+        for _ in 0..60 {
+            let mut b = vec![AFTER; BLOCK];
+            if !delay_for_transmit(&mut delay, &mut b, false) {
+                assert!(
+                    b.iter().all(|s| (*s - AFTER).abs() < 1e-6),
+                    "audio from before unmute was emitted after it"
+                );
+                emitted += 1;
+            }
+        }
+        assert!(emitted > 0, "nothing was sent after unmute");
+    }
+
     fn encoded_frames(n: usize) -> Vec<Vec<u8>> {
         let mut enc = VoiceEncoder::new(Quality::Balanced).unwrap();
         (0..n)
@@ -4637,6 +5069,129 @@ mod tests {
                 enc.encode(&pcm).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_chosen_quality_survives_the_budget_poll() {
+        // The worker sets the encoder to whatever `bitrate_budget` says on
+        // every block. When that ignored the configured quality, High and Low
+        // were overwritten with Balanced on the first block.
+        for q in [Quality::Low, Quality::Balanced, Quality::High] {
+            let shared = AudioShared::new();
+            shared.set_quality(q);
+            let b = shared.bitrate_budget();
+            assert_eq!(b.bitrate_bps, q.bitrate() as u32, "{q:?} with no cap");
+            assert!(!b.capped);
+            assert_eq!(shared.encoder_bitrate_bps(), q.bitrate() as u32);
+        }
+    }
+
+    #[test]
+    fn opting_into_auto_on_tcp_uses_the_ceiling_without_changing_fixed() {
+        let shared = AudioShared::new();
+        shared.set_bitrate_mode(BitrateMode::fixed(48_000));
+        let tcp = LinkReport {
+            tunnelled: true,
+            ..LinkReport::default()
+        };
+        assert_eq!(shared.report_link(tcp), 48_000);
+        assert_eq!(shared.preferred_bitrate_bps(), 48_000);
+        shared.set_bitrate_mode(BitrateMode::Auto);
+        assert_eq!(shared.preferred_bitrate_bps(), 24_000);
+        assert_eq!(shared.report_link(LinkReport::default()), 32_000);
+    }
+
+    #[test]
+    fn a_fixed_choice_is_never_overwritten_by_an_auto_update_in_flight() {
+        let lossy = LinkReport {
+            loss_up: Some(0.2),
+            ..Default::default()
+        };
+        for _ in 0..50 {
+            let shared = std::sync::Arc::new(AudioShared::new());
+            shared.set_bitrate_mode(BitrateMode::Auto);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let auto = {
+                let shared = shared.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        shared.report_link(lossy);
+                    }
+                })
+            };
+            barrier.wait();
+            shared.set_bitrate_mode(BitrateMode::Fixed(48_000));
+            auto.join().unwrap();
+            assert_eq!(shared.preferred_bitrate_bps(), 48_000);
+        }
+    }
+
+    #[test]
+    fn auto_follows_the_link_and_fixed_ignores_it() {
+        let lossy = LinkReport {
+            loss_up: Some(0.2),
+            ..Default::default()
+        };
+        let shared = AudioShared::new();
+        shared.set_bitrate_mode(BitrateMode::Auto);
+        assert_eq!(
+            shared.bitrate_budget().bitrate_bps,
+            super::super::adaptive::AUTO_START_BPS
+        );
+        let after = shared.report_link(lossy);
+        assert!(after < super::super::adaptive::AUTO_START_BPS);
+        assert_eq!(shared.bitrate_budget().bitrate_bps, after);
+        assert_eq!(shared.encoder_bitrate_bps(), after);
+
+        shared.set_bitrate_mode(BitrateMode::Fixed(48_000));
+        assert_eq!(shared.report_link(lossy), 48_000);
+        assert_eq!(shared.bitrate_budget().bitrate_bps, 48_000);
+        // Back to Auto resumes where the link left it, not from the start.
+        shared.set_bitrate_mode(BitrateMode::Auto);
+        assert_eq!(shared.bitrate_budget().bitrate_bps, after);
+    }
+
+    #[test]
+    fn shared_starts_in_auto_at_auto_start_bps() {
+        let shared = AudioShared::new();
+        assert_eq!(shared.bitrate_mode(), BitrateMode::Auto);
+        assert_eq!(
+            shared.bitrate_budget().bitrate_bps,
+            super::super::adaptive::AUTO_START_BPS
+        );
+        assert_eq!(
+            shared.encoder_bitrate_bps(),
+            super::super::adaptive::AUTO_START_BPS
+        );
+    }
+
+    #[test]
+    fn a_server_cap_still_wins_over_auto() {
+        let shared = AudioShared::new();
+        shared.set_bitrate_mode(BitrateMode::Fixed(64_000));
+        shared.set_bandwidth_cap(72_000);
+        // (72 000 − 12 800) × 0.9 = 53 280.
+        let b = shared.bitrate_budget();
+        assert!(b.capped);
+        assert_eq!(b.bitrate_bps, 53_280);
+    }
+
+    #[test]
+    fn a_server_cap_still_wins_over_the_chosen_quality() {
+        let shared = AudioShared::new();
+        shared.set_quality(Quality::High);
+        // 32 kbit/s leaves (32 000 − 12 800) × 0.9 ≈ 17 kbit/s for audio.
+        shared.set_bandwidth_cap(32_000);
+        let b = shared.bitrate_budget();
+        assert!(b.capped);
+        assert!(b.bitrate_bps < Quality::High.bitrate() as u32);
+        // And a cap looser than the choice does not raise it.
+        shared.set_bandwidth_cap(128_000);
+        let b = shared.bitrate_budget();
+        assert!(!b.capped);
+        assert_eq!(b.bitrate_bps, Quality::High.bitrate() as u32);
     }
 
     #[test]
@@ -6301,6 +6856,160 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reopen_waits_for_the_route_and_stops_retrying() {
+        let now = Instant::now();
+        let mut pending = FailedReopen::schedule(None, 7, ReopenTarget::Pair, now);
+        for i in 0..REOPEN_RETRIES {
+            let retry = pending.expect("a refused reopen left nothing to recover the streams");
+            let failed_at = now + REOPEN_INTERVAL * u32::from(i);
+            assert_eq!(
+                retry.delay(7, true, false, failed_at),
+                Some(REOPEN_INTERVAL)
+            );
+            let next_attempt = failed_at + REOPEN_INTERVAL;
+            assert_eq!(
+                retry.delay(7, true, false, next_attempt),
+                Some(Duration::ZERO)
+            );
+            pending = FailedReopen::schedule(pending, 7, ReopenTarget::Pair, next_attempt);
+        }
+        assert!(
+            pending.is_none(),
+            "a device that never came back retried forever"
+        );
+    }
+
+    #[test]
+    fn a_failed_reopen_cannot_outlive_the_request_that_owned_it() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        let gen = shared.device_generation();
+        let now = Instant::now();
+        let retry = FailedReopen::schedule(None, gen, ReopenTarget::Pair, now).unwrap();
+        assert_eq!(retry.delay(gen, false, false, now), None);
+
+        shared.set_audio_wanted(false);
+        shared.set_audio_wanted(true);
+        assert_eq!(
+            retry.delay(
+                shared.device_generation(),
+                shared.audio_wanted(),
+                false,
+                now,
+            ),
+            None,
+            "an old retry leaked into a different call"
+        );
+    }
+
+    #[test]
+    fn output_only_recovery_can_retry_tap_input_without_retrying_the_pair() {
+        let now = Instant::now();
+        let pair = FailedReopen::schedule(None, 7, ReopenTarget::Pair, now).unwrap();
+        let last_pair = FailedReopen {
+            remaining: 1,
+            ..pair
+        };
+        let tap = FailedReopen::schedule(Some(last_pair), 7, ReopenTarget::TapInput, now).unwrap();
+        assert!(tap.target == ReopenTarget::TapInput);
+        assert_eq!(tap.remaining, REOPEN_RETRIES);
+
+        let due = now + REOPEN_INTERVAL;
+        assert_eq!(tap.delay(7, true, true, due), Some(Duration::ZERO));
+        assert_eq!(tap.delay(7, true, false, due), None, "taps were disarmed");
+        assert_eq!(tap.delay(7, false, true, due), None, "audio was released");
+        assert_eq!(tap.delay(8, true, true, due), None, "capture mode changed");
+    }
+
+    #[test]
+    fn an_interruption_blocks_reopens_but_keeps_current_capture_intent() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        shared.request_reopen();
+        shared.set_platform_audio_interrupted(true);
+        let held = shared.device_generation();
+
+        assert!(shared.platform_interrupted());
+        assert!(!shared.take_reopen_request(), "a queued reopen survived");
+        shared.request_reopen();
+        assert!(
+            !shared.set_capture_wanted(false),
+            "must not wait for an open"
+        );
+        assert!(!shared.capture_wanted(), "the Pocket timeout was forgotten");
+        assert_eq!(shared.device_generation(), held);
+
+        shared.set_platform_audio_interrupted(false);
+        assert!(!shared.platform_interrupted());
+        assert!(shared.device_generation() > held);
+        assert!(shared.take_reopen_request());
+    }
+
+    #[test]
+    fn ending_an_interruption_does_not_restore_released_audio() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        shared.set_platform_audio_interrupted(true);
+        shared.set_audio_wanted(false);
+        shared.set_platform_audio_interrupted(false);
+        assert!(!shared.audio_wanted());
+        assert!(!shared.take_reopen_request());
+    }
+
+    #[test]
+    fn interrupted_playback_drops_queued_and_incoming_voice_but_accepts_live_voice_after() {
+        let shared = AudioShared::new();
+        shared.set_audio_wanted(true);
+        let frames = encoded_frames(DEFAULT_TARGET_FRAMES + 2);
+        let (mut scratch, mut mixed) = (Vec::new(), Vec::new());
+
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, i as u64, frame.clone(), false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(!shared.playback_queue.lock().is_empty());
+        assert!(!shared.speakers.lock().is_empty());
+
+        shared.set_platform_audio_interrupted(true);
+        assert!(
+            shared.playback_queue.lock().is_empty(),
+            "already mixed audio waited for the headset to return"
+        );
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "not-yet-mixed voice waited for the headset to return"
+        );
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 100 + i as u64, frame.clone(), false));
+        }
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "voice received while Siri held audio was queued"
+        );
+
+        shared.set_platform_audio_interrupted(false);
+        for (i, frame) in frames.iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 150 + i as u64, frame.clone(), false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(shared.playback_queue.lock().is_empty());
+        assert!(
+            shared.speakers.lock().is_empty(),
+            "voice arrived after Siri but before the output stream reopened"
+        );
+        shared.finish_interrupted_playout(shared.device_generation());
+
+        for (i, frame) in frames.into_iter().enumerate() {
+            shared.push_incoming(0, &packet(1, 200 + i as u64, frame, false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(
+            !shared.playback_queue.lock().is_empty(),
+            "new voice could not start after Siri"
+        );
+    }
+
+    #[test]
     fn the_caller_is_told_whether_the_device_opened() {
         let shared = Arc::new(AudioShared::new());
         shared.set_audio_wanted(true);
@@ -6650,5 +7359,149 @@ mod tests {
             !shared.capture_wanted(),
             "the open must see the intent that was declared before it"
         );
+    }
+
+    #[test]
+    fn overlapping_catchup_speaker_has_no_fifty_hz_dropouts() {
+        let shared = AudioShared::new();
+        shared.set_normalise_levels(false);
+
+        let mut enc = VoiceEncoder::new(Quality::Balanced).unwrap();
+        let silence_pkt = enc.encode(&[0.0f32; FRAME_SAMPLES]).unwrap();
+        for i in 0..DEFAULT_TARGET_FRAMES {
+            let seq = i as u64 * SEQ_UNITS_PER_FRAME;
+            shared.push_incoming(0, &packet(1, seq, silence_pkt.clone(), false));
+        }
+
+        // Speaker 2 arrives with a 3-second backlog while speaker 1 paces at 1.0x.
+        let tone_frames = encoded_frames(150);
+        for (i, f) in tone_frames.into_iter().enumerate() {
+            let seq = i as u64 * SEQ_UNITS_PER_FRAME;
+            shared.push_incoming(0, &packet(2, seq, f, false));
+        }
+
+        let (mut scratch, mut mixed) = (Vec::new(), Vec::new());
+        let rounds = 60usize;
+        for r in 0..rounds {
+            let seq = (DEFAULT_TARGET_FRAMES + r) as u64 * SEQ_UNITS_PER_FRAME;
+            shared.push_incoming(0, &packet(1, seq, silence_pkt.clone(), false));
+            mix_speakers(&shared, &mut scratch, &mut mixed);
+            assert_eq!(mixed.len(), FRAME_SAMPLES, "round {r} returned short mix");
+            if r >= 15 {
+                let tail_rms = crate::audio::dsp::rms(&mixed[FRAME_SAMPLES * 3 / 4..]);
+                assert!(
+                    tail_rms > 0.05,
+                    "round {r} had a 50 Hz tail dropout (rms={tail_rms})"
+                );
+            }
+        }
+
+        let speakers = shared.speakers.lock();
+        let (_, decoded) = speakers[&stream_key(0, 2)].frame_counts();
+        assert!(
+            decoded > 75,
+            "overlapping catch-up speaker only decoded {decoded} frames in {rounds} rounds"
+        );
+    }
+
+    #[test]
+    fn back_to_back_utterances_and_late_packet_across_mix_speakers() {
+        let shared = AudioShared::new();
+        let frames = encoded_frames(DEFAULT_TARGET_FRAMES + 4);
+
+        // Utterance 1 ends at seq 8, with seq 6 delayed.
+        shared.push_incoming(0, &packet(1, 0, frames[0].clone(), false));
+        shared.push_incoming(0, &packet(1, 2, frames[1].clone(), false));
+        shared.push_incoming(0, &packet(1, 4, frames[2].clone(), false));
+        shared.push_incoming(0, &packet(1, 8, frames[3].clone(), true));
+
+        let (mut scratch, mut mixed) = (Vec::new(), Vec::new());
+        // Plays 0, 2, 4, and conceals 6; seq 8 (terminator) remains queued.
+        for _ in 0..4 {
+            mix_speakers(&shared, &mut scratch, &mut mixed);
+            assert_eq!(mixed.len(), FRAME_SAMPLES);
+        }
+
+        // Late packet 6 before seq 8 drains must not wipe seq 8.
+        shared.push_incoming(0, &packet(1, 6, frames[2].clone(), false));
+        {
+            let speakers = shared.speakers.lock();
+            let buf = &speakers[&stream_key(0, 1)];
+            assert_eq!(buf.buffered(), 1);
+            assert_eq!(buf.late_packets(), 1);
+        }
+
+        // Drain seq 8.
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert_eq!(mixed.len(), FRAME_SAMPLES);
+
+        // Before reaping: another late packet 6 and the first frame of a
+        // monotonic second utterance arrive.
+        shared.push_incoming(0, &packet(1, 6, frames[2].clone(), false));
+        shared.push_incoming(0, &packet(1, 10, frames[4].clone(), false));
+
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert!(
+            mixed.is_empty(),
+            "second utterance bypassed target backlog via stale finished flag"
+        );
+        {
+            let speakers = shared.speakers.lock();
+            let buf = speakers
+                .get(&stream_key(0, 1))
+                .expect("speaker should not be reaped once utterance 2 started");
+            assert_eq!(buf.buffered(), 1);
+            assert_eq!(buf.late_packets(), 2);
+        }
+
+        let rest = &frames[5..4 + DEFAULT_TARGET_FRAMES];
+        for (idx, f) in rest.iter().enumerate() {
+            let seq = 12 + idx as u64 * SEQ_UNITS_PER_FRAME;
+            shared.push_incoming(0, &packet(1, seq, f.clone(), false));
+        }
+        mix_speakers(&shared, &mut scratch, &mut mixed);
+        assert_eq!(mixed.len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn preview_worker_drops_chain_on_idle_timeout_and_reinitializes() {
+        let shared = Arc::new(AudioShared::new());
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let generation = shared.preview_generation.load(Ordering::Acquire);
+        *shared.preview_tx.lock() = Some(tx);
+
+        let timeout = Duration::from_millis(30);
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            preview_worker_with_timeout(worker_shared, rx, generation, timeout);
+        });
+
+        let samples = vec![0.0f32; FRAME_SIZE * 2];
+        assert_eq!(shared.preview_push_processed(&samples), samples.len());
+        handle.join().unwrap();
+
+        assert!(
+            shared.preview_tx.lock().is_none(),
+            "idle timeout should clear preview_tx and drop the preview chain"
+        );
+        assert_eq!(shared.preview_queued(), samples.len());
+
+        // Subsequent pushes lazily respawn the worker and chain.
+        shared.preview_clear();
+        assert_eq!(shared.preview_push_processed(&samples), samples.len());
+        assert!(shared.preview_tx.lock().is_some());
+        shared.stop();
+        assert!(shared.preview_tx.lock().is_none());
+    }
+
+    #[test]
+    fn render_segments_matches_exact_sample_count() {
+        let segments = [(440.0, 120), (0.0, 250), (-1.0, 40)];
+        let expected: usize = segments
+            .iter()
+            .map(|&(_, ms)| (SAMPLE_RATE as u64 * ms as u64 / 1000) as usize)
+            .sum();
+        let pcm = render_segments(&segments, 0.25);
+        assert_eq!(pcm.len(), expected);
     }
 }

@@ -309,6 +309,22 @@ class MainActivity : FlutterActivity() {
             "mumbleway/buttons",
         )
         buttonChannel = buttons
+        buttons.setMethodCallHandler { call, result ->
+            when (call.method) {
+                // A saved binding isn't a media session. Report actual state
+                // without claiming the keys just because a binding exists.
+                "captureMediaButtons" ->
+                    result.success(if (OverlayService.isCapturingMediaButtons) "listening" else "idle")
+                // Learning a button is the one reason to hold the session
+                // outside a call: the press has to reach us to be learned.
+                "learnMediaButtons" -> {
+                    val learning = call.arguments as? Boolean ?: false
+                    OverlayService.setMediaListening(learning)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         OverlayService.onMediaButton = { keyCode, pressed ->
             runOnUiThread {
                 buttons.invokeMethod(
@@ -316,6 +332,9 @@ class MainActivity : FlutterActivity() {
                     mapOf("keyCode" to keyCode, "pressed" to pressed),
                 )
             }
+        }
+        OverlayService.onMediaCaptureChanged = { listening ->
+            runOnUiThread { buttons.invokeMethod("mediaCaptureChanged", listening) }
         }
 
         ch.setMethodCallHandler { call, result ->
@@ -481,6 +500,7 @@ class MainActivity : FlutterActivity() {
         audioRouting.deactivate()
         OverlayService.onTransmit = null
         OverlayService.onMediaButton = null
+        OverlayService.onMediaCaptureChanged = null
         OverlayService.onToggleMute = null
         OverlayService.onToggleDeafen = null
         OverlayService.onOpenApp = null

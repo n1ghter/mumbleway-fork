@@ -78,6 +78,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    // Learning lives on the singleton button controller, not on this screen.
+    // Leaving Settings mid-Learn would otherwise keep it armed, and with it
+    // the media session that takes play/pause away from the music player.
+    // The controller directly, not AppState: notifying listeners while the
+    // tree is being torn down would rebuild other widgets mid-unmount.
+    final buttons = _held?.buttons;
+    if (buttons != null && buttons.isLearning) buttons.cancelLearning();
     _held?.releaseAudio();
     super.dispose();
   }
@@ -406,6 +413,7 @@ class _DeviceSection extends StatelessWidget {
         const _SimpleModelTile(),
         const _NormaliseTile(),
         const _JitterBufferTile(),
+        const _VoiceBitrateTile(),
         const _ReverbTile(),
         const _TestOutputTile(),
       ],
@@ -816,6 +824,118 @@ class _NormaliseTile extends StatelessWidget {
   }
 }
 
+/// The voice bitrate: "Auto", or a fixed rate on a slider.
+///
+/// "Auto" shows the rate in force right now, polled from the engine, because a
+/// setting that moves by itself and does not say where it went is one a rider
+/// cannot judge. The server's own allowance applies on top of either, which the
+/// diagnostics panel already reports when it bites.
+class _VoiceBitrateTile extends StatefulWidget {
+  const _VoiceBitrateTile();
+
+  @override
+  State<_VoiceBitrateTile> createState() => _VoiceBitrateTileState();
+}
+
+class _VoiceBitrateTileState extends State<_VoiceBitrateTile> {
+  Timer? _poll;
+  int? _nowBps;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+    _poll = Timer.periodic(const Duration(seconds: 2), (_) => _read());
+  }
+
+  void _read() {
+    int? bps;
+    try {
+      bps = voiceBitrateNowBps();
+    } catch (_) {
+      // No engine, as in a widget test: say nothing rather than a guess.
+    }
+    if (bps != _nowBps && mounted) setState(() => _nowBps = bps);
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Watch<int>((state) => state.voiceBitrateBps, (context, state) {
+      final l = L.of(context);
+      final (lo, hi, step) = AppState.bitrateBounds;
+      final auto = state.voiceBitrateBps == 0;
+      final fixed =
+          (auto ? AppState.defaultFixedBitrateBps : state.voiceBitrateBps)
+              .clamp(lo, hi)
+              .toDouble();
+      final now = _nowBps;
+      final label = auto
+          ? (now != null && now > 0
+                ? l.voiceBitrateAutoNow((now / 1000).round())
+                : l.voiceBitrateAuto)
+          : l.diagKbps((fixed / 1000).round());
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.graphic_eq, size: 20),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    l.voiceBitrate,
+                    style: const TextStyle(fontSize: 15),
+                  ),
+                ),
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text(l.voiceBitrateAuto),
+              value: auto,
+              onChanged: (on) => state.setVoiceBitrateSetting(
+                bps: on ? 0 : AppState.defaultFixedBitrateBps,
+              ),
+            ),
+            if (!auto)
+              Slider(
+                value: fixed,
+                min: lo.toDouble(),
+                max: hi.toDouble(),
+                divisions: (hi - lo) ~/ step,
+                onChanged: (v) => state.setVoiceBitrateSetting(bps: v.round()),
+              ),
+            Text(
+              l.voiceBitrateBody,
+              style: TextStyle(
+                fontSize: 11,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 4),
+          ],
+        ),
+      );
+    });
+  }
+}
+
 /// How much incoming audio is held back before it is played.
 ///
 /// Given its own tile with the explanation attached rather than dropped into
@@ -1112,7 +1232,7 @@ class _ButtonDiagnostics extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
       child: Text(
-        '${l.remoteListening}  ·  '
+        '${buttons.captureState == 'idle' ? l.remoteIdle : l.remoteListening}  ·  '
         '${heard == null ? l.remoteNothingYet : l.remoteLastButton(heard)}',
         style: TextStyle(
           fontSize: 11,
@@ -1138,6 +1258,8 @@ class _ButtonBindingsState extends State<_ButtonBindings> {
     final l = L.of(context);
     final state = AppStateScope.of(context);
     final learning = state.buttons.isLearning;
+    final supportsGlobal = ButtonController.supportsGlobalHotkeys;
+    final scheme = Theme.of(context).colorScheme;
 
     return Column(
       children: [
@@ -1145,12 +1267,50 @@ class _ButtonBindingsState extends State<_ButtonBindings> {
           ListTile(
             leading: const Icon(Icons.radio_button_checked),
             title: Text(b.displayName),
-            subtitle: Text(b.action.label(l)),
-            trailing: IconButton(
-              icon: const Icon(Icons.close),
-              tooltip: l.removeBinding,
-              onPressed: () => state.removeButtonBinding(b.keyId),
-            ),
+            subtitle: supportsGlobal && state.buttons.isGlobalRejected(b)
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(b.action.label(l)),
+                      Text(
+                        l.globalHotkeyUnavailable,
+                        style: TextStyle(fontSize: 11, color: scheme.error),
+                      ),
+                    ],
+                  )
+                : supportsGlobal &&
+                      !ButtonController.isSyntheticMediaKey(b.keyId) &&
+                      !ButtonController.isSafeGlobalKey(
+                        keyId: b.keyId,
+                        modifiers: b.modifiers,
+                      )
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(b.action.label(l)),
+                      Text(
+                        l.globalHotkeyRequiresModifier,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  )
+                : Text(b.action.label(l)),
+            trailing:
+                supportsGlobal && !ButtonController.isSyntheticMediaKey(b.keyId)
+                ? _buildDesktopTrailing(context, l, state, b)
+                : IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: l.removeBinding,
+                    onPressed: () => state.removeButtonBinding(
+                      b.keyId,
+                      modifiers: b.modifiers,
+                    ),
+                  ),
           ),
         if (state.buttonBindings.isEmpty)
           Padding(
@@ -1214,6 +1374,73 @@ class _ButtonBindingsState extends State<_ButtonBindings> {
               ],
             ),
           ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopTrailing(
+    BuildContext context,
+    L l,
+    AppState state,
+    ButtonBinding b,
+  ) {
+    final safeGlobal = ButtonController.isSafeGlobalKey(
+      keyId: b.keyId,
+      modifiers: b.modifiers,
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Tooltip(
+          message: safeGlobal
+              ? l.globalHotkeyTooltip
+              : l.globalHotkeyRequiresModifier,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: safeGlobal
+                ? () => state.setButtonBindingGlobal(
+                    b.keyId,
+                    b.modifiers,
+                    !b.global,
+                  )
+                : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Checkbox(
+                    value: safeGlobal && b.global,
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onChanged: safeGlobal
+                        ? (v) => state.setButtonBindingGlobal(
+                            b.keyId,
+                            b.modifiers,
+                            v ?? false,
+                          )
+                        : null,
+                  ),
+                  Text(
+                    l.globalHotkey,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: safeGlobal
+                          ? null
+                          : Theme.of(context).disabledColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        IconButton(
+          icon: const Icon(Icons.close),
+          tooltip: l.removeBinding,
+          onPressed: () =>
+              state.removeButtonBinding(b.keyId, modifiers: b.modifiers),
+        ),
       ],
     );
   }
@@ -1438,8 +1665,58 @@ class _OverlayTile extends StatefulWidget {
   State<_OverlayTile> createState() => _OverlayTileState();
 }
 
-class _OverlayTileState extends State<_OverlayTile> {
+class _OverlayTileState extends State<_OverlayTile>
+    with WidgetsBindingObserver {
   bool _busy = false;
+
+  /// Whether Android lets the window draw over other apps. Read separately
+  /// from the switch, which shows the rider's preference: with the preference
+  /// on and the permission refused, tapping the switch would turn the feature
+  /// off instead of asking for the grant, so the grant gets its own action.
+  bool? _permitted;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshPermission());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Coming back from Android's settings is how the grant arrives.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshPermission();
+  }
+
+  Future<void> _refreshPermission() async {
+    if (!mounted) return;
+    final state = AppStateScope.read(context);
+    if (state.overlayKind != FloatingKind.androidOverlay) return;
+    bool? permitted;
+    try {
+      permitted = await state.overlay.hasPermission();
+    } catch (_) {
+      return;
+    }
+    if (!mounted || permitted == _permitted) return;
+    setState(() => _permitted = permitted);
+  }
+
+  Future<void> _grantPermission(AppState state) async {
+    setState(() => _busy = true);
+    final messenger = ScaffoldMessenger.of(context);
+    final error = await state.enableOverlay();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    await _refreshPermission();
+    if (error != null) showError(messenger, error);
+  }
 
   /// Each platform grants a different set of controls, and on iOS the system
   /// owns the buttons outright. Saying which is which up front is the only way
@@ -1474,7 +1751,7 @@ class _OverlayTileState extends State<_OverlayTile> {
           title: Text(l.floatingWindow),
           subtitle: Text(_subtitleFor(kind)),
           isThreeLine: kind == FloatingKind.iosPictureInPicture,
-          value: state.overlayEnabled,
+          value: state.wantOverlay,
           onChanged: _busy
               ? null
               : (want) async {
@@ -1488,11 +1765,30 @@ class _OverlayTileState extends State<_OverlayTile> {
                   }
                   if (!mounted) return;
                   setState(() => _busy = false);
+                  await _refreshPermission();
                   if (error != null) {
                     showError(messenger, error);
                   }
                 },
         ),
+        if (kind == FloatingKind.androidOverlay &&
+            state.wantOverlay &&
+            _permitted == false)
+          ListTile(
+            key: const ValueKey('overlay-permission-missing'),
+            leading: const SizedBox(width: 24),
+            title: Text(
+              l.floatingPermissionMissing,
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.error,
+              ),
+            ),
+            trailing: TextButton(
+              onPressed: _busy ? null : () => _grantPermission(state),
+              child: Text(l.floatingPermissionGrant),
+            ),
+          ),
         // A snackbar is gone in four seconds and this arrives after one. What
         // the system said has to stay on screen beside the switch that asked
         // it — and that includes success, because a window that opened and
@@ -1526,7 +1822,10 @@ class _FingerprintTileState extends State<_FingerprintTile> {
   @override
   void initState() {
     super.initState();
-    clientCertificateFingerprint()
+    // `Future.sync` so a bridge that is not initialised (a widget test, or a
+    // failed engine load) lands in `catchError` instead of throwing out of
+    // `initState` and taking the whole settings list down with it.
+    Future.sync(clientCertificateFingerprint)
         .then((v) {
           if (mounted) setState(() => _fp = v);
         })

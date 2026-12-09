@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mumbleway/src/rust/api/mumbleway.dart' show ConnStatus, MicMode;
+import 'package:mumbleway/src/rust/api/mumbleway.dart'
+    show AppEvent, ConnStatus, MicMode, UiSpeakerLevel;
 import 'package:mumbleway/state/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -88,6 +89,34 @@ void main() {
       isFalse,
       reason: 'thirty seconds of silence and the claim is dropped',
     );
+  });
+
+  testWidgets('short incoming tones do not restart the cooldown', (
+    tester,
+  ) async {
+    final state = await armed();
+    try {
+      const tone = AppEvent.speakerLevels(
+        levels: [UiSpeakerLevel(serverId: 'a', session: 7, levelDb: -18)],
+      );
+      const noTone = AppEvent.speakerLevels(levels: []);
+      // Reproduce the physical-headset test: a peer sends a brief beep every
+      // five seconds, with no speech from the rider.
+      for (var second = 1; second < 30; second++) {
+        final playing = second % 5 == 1;
+        state.onEvent(playing ? tone : noTone);
+        if (playing) {
+          expect(state.runtimeFor('a').speakerLevels, contains(7));
+        }
+        await tester.pump(const Duration(seconds: 1));
+        expect(state.captureIdleLeft, 30 - second);
+        expect(state.riderWantsMic, isTrue);
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(state.riderWantsMic, isFalse);
+    } finally {
+      state.dispose();
+    }
   });
 
   /// **Measured from the last voice, not from the timer.** Re-arming for the
